@@ -1,0 +1,4217 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useState, useEffect, useRef } from "react";
+import { apiFetch } from "../utils/api.ts";
+import {
+  Settings,
+  Cpu,
+  Shield,
+  History,
+  Save,
+  Trash2,
+  FolderOpen,
+  ArrowLeftRight,
+  Sparkles,
+  TrendingUp,
+  Clock,
+  Globe,
+  Sliders,
+  Layers,
+  Download,
+  Upload,
+  CheckCircle,
+} from "lucide-react";
+import { StrategyConfig, ConfigHistoryEntry, NewsSource } from "../types.js";
+
+const AVAILABLE_GATES = [
+  { id: "catboost", label: "CatBoost AI Prediction Threshold", supportsWeight: true },
+  { id: "regime", label: "Market Regime Lock", supportsWeight: true },
+  { id: "trend", label: "Exponential Trend Alignment", supportsWeight: true },
+  { id: "volume", label: "Relative Volume Confirmation", supportsWeight: true },
+  { id: "preflight", label: "Pre-Flight Account & Operational Safety Gate", supportsWeight: false },
+  { id: "adx", label: "ADX Trend Strength Filter", supportsWeight: true },
+  { id: "timing", label: "Optimal Session Timing Window Check (IST)", supportsWeight: false },
+  { id: "value_extension", label: "Unified Value Extension Anchor", supportsWeight: true },
+  { id: "structure", label: "Market Structure Confirmation", supportsWeight: false },
+  { id: "orderflow", label: "Binance Order Flow Confirmation", supportsWeight: true },
+  { id: "squeeze", label: "Volatility Compression (Squeeze) Filter", supportsWeight: true },
+  { id: "orderbook", label: "Order Book Imbalance & Liquidity Depth Gate", supportsWeight: true },
+  { id: "volume_profile", label: "Multi-Timeframe Volume Profiling (Horizontal Liquidity)", supportsWeight: true },
+  { id: "atr", label: "Minimum ATR Volatility Filter", supportsWeight: false },
+  { id: "regime_cooldown", label: "Regime Transition Cooldown", supportsWeight: false },
+];
+
+interface ConfigPageProps {
+  config: StrategyConfig;
+  profiles: Record<string, StrategyConfig>;
+  history: ConfigHistoryEntry[];
+  onRefresh: () => void;
+}
+
+const parseInputNumber = (val: string, isFloat = false) => {
+  if (val === "" || val === "-" || val === "." || val === "-." || val.endsWith(".")) {
+    return val as any;
+  }
+  const parsed = isFloat ? parseFloat(val) : parseInt(val);
+  return isNaN(parsed) ? val as any : parsed;
+};
+
+export default function ConfigPage({
+  config,
+  profiles,
+  history,
+  onRefresh,
+}: ConfigPageProps) {
+  const [activeTab, setActiveTab] = useState<"general" | "ml" | "sentiment" | "risk" | "profiles" | "history" | "market_structure">("general");
+  const [newProfileName, setNewProfileName] = useState("");
+  const [keywordInput, setKeywordInput] = useState("");
+  const [isRetraining, setIsRetraining] = useState(false);
+  const [retrainMsg, setRetrainMsg] = useState("");
+
+  const handleRetrainModel = async () => {
+    if (isRetraining) return;
+    setIsRetraining(true);
+    setRetrainMsg("Retraining job initiated on previous data...");
+    try {
+      const res = await apiFetch("/api/ml/retrain", {
+        method: "POST"
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setRetrainMsg(`Success: Walk-forward retraining job (${data.job_id}) started in background. Hot-deploying converged model parameters shortly!`);
+        setTimeout(() => {
+          onRefresh();
+          // Read updated config after training completion (which takes ~4 seconds in simulation)
+          apiFetch("/api/config").then(configRes => {
+            if (configRes.ok) {
+              configRes.json().then(latest => {
+                if (latest && latest.ml_settings) {
+                  setMlConfig(latest.ml_settings);
+                }
+              });
+            }
+          });
+          setIsRetraining(false);
+          setRetrainMsg("");
+        }, 5000);
+      } else {
+        setRetrainMsg("Failed to start retraining job. Check backend logs.");
+        setIsRetraining(false);
+      }
+    } catch (e) {
+      setRetrainMsg("Error connecting to retraining service.");
+      setIsRetraining(false);
+    }
+  };
+
+  // Sub-tab State Mirroring
+  const prevConfigRef = useRef(config);
+  const [generalConfig, setGeneralConfig] = useState(config.general);
+  const [selectedRegimeTab, setSelectedRegimeTab] = useState<"STRONG_UPTREND" | "STRONG_DOWNTREND" | "RANGE_BOUND" | "HIGH_VOLATILITY" | "LOW_VOLATILITY">("STRONG_UPTREND");
+  const [mlConfig, setMlConfig] = useState(config.ml_settings);
+  const [sentimentConfig, setSentimentConfig] = useState(config.sentiment_settings);
+  const [riskConfig, setRiskConfig] = useState(config.risk_management);
+  const [gateScoringConfig, setGateScoringConfig] = useState(config.gate_scoring || {
+    enabled: true,
+    confidence_threshold: 70,
+    weights: {
+      catboost_ai: 25,
+      market_regime: 15,
+      trend_alignment: 10,
+      adx_strength: 5,
+      relative_volume: 10,
+      overextension: 10,
+      wedge_filter: 5,
+      order_flow: 10,
+      squeeze_filter: 5,
+      order_book: 5,
+      volume_profile: 10,
+      ...((config.gate_scoring && config.gate_scoring.weights) || {}),
+    },
+    adaptive_modifiers: {
+      trending: {
+        trend_alignment_weight_boost: 10,
+        catboost_weight_boost: 5,
+        volume_profile_weight_boost: -5,
+        adx_strength_weight_boost: 10,
+        order_flow_weight_boost: 5,
+        squeeze_filter_weight_reduction: -10,
+      },
+      ranging: {
+        order_flow_weight_boost: 15,
+        trend_alignment_weight_reduction: -10,
+        volume_profile_weight_boost: 10,
+        overextension_weight_boost: 15,
+        order_book_weight_boost: 10,
+        adx_strength_weight_reduction: -10,
+      },
+      high_volatility: {
+        relative_volume_weight_boost: 10,
+        overextension_weight_boost: 10,
+        volume_profile_weight_boost: 5,
+        order_book_weight_boost: 15,
+        order_flow_weight_boost: 10,
+        trend_alignment_weight_reduction: -5,
+      },
+      low_volatility: {
+        squeeze_filter_weight_boost: 15,
+        volume_profile_weight_boost: 0,
+        wedge_filter_weight_boost: 10,
+        relative_volume_weight_reduction: -5,
+        order_flow_weight_boost: 10,
+      },
+    },
+  });
+  const [msConfig, setMsConfig] = useState(config.market_structure || {
+    min_breakout_body_ratio: 0.22,
+    allow_immediate_breakout: true,
+    hf_momentum_adx_threshold: 30,
+    hf_orderflow_taker_buy_ratio_long: 0.58,
+    hf_orderflow_imbalance_ratio_long: 0.30,
+    hf_orderflow_taker_buy_ratio_short: 0.42,
+    hf_orderflow_imbalance_ratio_short: -0.30,
+    pullback_multiplier_limit: 0.6,
+    ema_retrace_multiplier_limit: 0.4,
+    bypass_ema200_on_momentum: true,
+    ema200_proximity_divisor: 3.0,
+    weak_trend_adx_threshold: 25,
+    trend_alignment_adx_threshold: 30,
+    super_trend_adx_threshold: 35,
+    fast_ema_period: 20,
+    medium_ema_period: 50,
+    slow_ema_period: 200,
+    micro_trend_alignment_enabled: true,
+    micro_trend_fast_period: 5,
+    micro_trend_slow_period: 15,
+    fallback_crossover_enabled: true,
+    fallback_crossover_fast_period: 5,
+    fallback_crossover_slow_period: 15,
+    fallback_crossover_bounce_atr_fraction: 0.15,
+    fallback_crossover_invalidation_atr_fraction: 0.25,
+    crossover_only_strategy_enabled: false,
+    crossover_only_fast_period: 5,
+    crossover_only_slow_period: 15,
+    crossover_only_rsi_limit: 70,
+    crossover_only_adx_threshold: 25,
+    crossover_only_lookback_candles: 5,
+    timeframe_minutes: 5,
+  });
+
+  useEffect(() => {
+    const configStr = JSON.stringify(config);
+    const prevStr = JSON.stringify(prevConfigRef.current);
+    if (prevStr !== configStr) {
+      prevConfigRef.current = config;
+      if (config.general) setGeneralConfig(config.general);
+      if (config.ml_settings) setMlConfig(config.ml_settings);
+      if (config.sentiment_settings) setSentimentConfig(config.sentiment_settings);
+      if (config.risk_management) setRiskConfig(config.risk_management);
+      if (config.market_structure) setMsConfig(config.market_structure);
+      if (config.gate_scoring) setGateScoringConfig(config.gate_scoring);
+    }
+  }, [config]);
+
+  const sanitizeCategoryData = (category: string, data: any) => {
+    const cleaned = { ...data };
+
+    const defaultsMap: Record<string, Record<string, any>> = {
+      general: {
+        regime_candle_interval_minutes: 3,
+        max_trades_per_day: 8,
+        cooldown_minutes: 30,
+        relative_volume_threshold: 1.3,
+        adx_threshold: 22.0,
+        order_book_min_depth: 4.0,
+        order_book_max_imbalance: 0.35,
+        order_book_max_spoof_risk: 70,
+        required_gates: [
+          "catboost", "regime", "trend", "volume", "preflight", "adx",
+          "timing", "value_extension", "wedge", "structure", "orderflow", "squeeze",
+          "orderbook", "volume_profile", "atr", "regime_cooldown"
+        ],
+        regime_macro_slope_lookback: 5,
+        regime_macro_slope_threshold: 0.0005,
+        regime_ribbon_compression_threshold: 0.0015,
+      },
+      risk_management: {
+        default_quantity_btc: 0.001,
+        risk_per_trade_pct: 0.5,
+        max_risk_per_trade_pct: 1.0,
+        leverage: 20,
+        stop_loss_atr_multiplier: 2.2,
+        take_profit_ratio: 2.5,
+        min_stop_loss_distance_usd: 80,
+        min_stop_loss_distance_pct: 0.12,
+        static_stop_loss_value_usd: 150,
+        max_atr_for_stop_loss_value: 100,
+        trailing_stop_loss_distance_atr: 1.8,
+        trailing_stop_loss_activation_ratio: 1.2,
+        max_consecutive_losses: 3,
+        consecutive_losses_cooldown_minutes: 30,
+        daily_loss_limit_pct: 2.0,
+        weekly_loss_limit_pct: 5.0,
+        intra_trade_drawdown_limit_pct: 1.5,
+      },
+      ml_settings: {
+        entry_threshold_long: 0.8,
+        entry_threshold_short: 0.2,
+        model_version: "v2.4.1",
+        training_window_months: 6,
+      },
+      sentiment_settings: {
+        entry_threshold_long: 0.25,
+        entry_threshold_short: -0.25,
+        protection_window_minutes: 15,
+      },
+      market_structure: {
+        min_breakout_body_ratio: 0.22,
+        allow_immediate_breakout: true,
+        hf_momentum_adx_threshold: 30,
+        hf_orderflow_taker_buy_ratio_long: 0.58,
+        hf_orderflow_imbalance_ratio_long: 0.30,
+        hf_orderflow_taker_buy_ratio_short: 0.42,
+        hf_orderflow_imbalance_ratio_short: -0.30,
+        pullback_multiplier_limit: 0.6,
+        ema_retrace_multiplier_limit: 0.4,
+        bypass_ema200_on_momentum: true,
+        ema200_proximity_divisor: 3.0,
+        weak_trend_adx_threshold: 25,
+        trend_alignment_adx_threshold: 30,
+        super_trend_adx_threshold: 35,
+        fast_ema_period: 20,
+        medium_ema_period: 50,
+        slow_ema_period: 200,
+        micro_trend_alignment_enabled: true,
+        micro_trend_fast_period: 5,
+        micro_trend_slow_period: 15,
+        fallback_crossover_enabled: true,
+        fallback_crossover_fast_period: 5,
+        fallback_crossover_slow_period: 15,
+        fallback_crossover_bounce_atr_fraction: 0.15,
+        fallback_crossover_invalidation_atr_fraction: 0.25,
+        crossover_only_strategy_enabled: false,
+        crossover_only_fast_period: 5,
+        crossover_only_slow_period: 15,
+        crossover_only_rsi_limit: 70,
+        crossover_only_adx_threshold: 25,
+        crossover_only_lookback_candles: 5,
+        timeframe_minutes: 5,
+      }
+    };
+
+    const categoryDefaults = defaultsMap[category];
+    if (categoryDefaults) {
+      for (const key of Object.keys(categoryDefaults)) {
+        if (typeof categoryDefaults[key] === "number") {
+          const val = cleaned[key];
+          if (val === "" || val === undefined || val === null || isNaN(Number(val))) {
+            cleaned[key] = categoryDefaults[key];
+          } else {
+            cleaned[key] = Number(val);
+          }
+        }
+      }
+    }
+
+    // Cast top-level string values that represent numbers
+    for (const key of Object.keys(cleaned)) {
+      const val = cleaned[key];
+      if (typeof val === "string") {
+        const trimmed = val.trim();
+        if (trimmed !== "" && trimmed !== "-" && trimmed !== "." && trimmed !== "-.") {
+          const num = Number(trimmed);
+          if (!isNaN(num) && isFinite(num)) {
+            cleaned[key] = num;
+          }
+        }
+      }
+    }
+
+    if (category === "sentiment_settings") {
+      if (cleaned.weights) {
+        const cleanedWeights = { ...cleaned.weights };
+        for (const k of Object.keys(cleanedWeights)) {
+          const val = cleanedWeights[k];
+          const num = Number(val);
+          cleanedWeights[k] = !isNaN(num) && isFinite(num) ? num : 20;
+        }
+        cleaned.weights = cleanedWeights;
+      }
+      if (cleaned.refresh_rates_min) {
+        const cleanedIntervals = { ...cleaned.refresh_rates_min };
+        for (const k of Object.keys(cleanedIntervals)) {
+          const val = cleanedIntervals[k];
+          const num = Number(val);
+          cleanedIntervals[k] = !isNaN(num) && isFinite(num) ? num : 5;
+        }
+        cleaned.refresh_rates_min = cleanedIntervals;
+      }
+    }
+
+    if (category === "gate_scoring") {
+      if (cleaned.confidence_threshold !== undefined) {
+        cleaned.confidence_threshold = Number(cleaned.confidence_threshold);
+      }
+      if (cleaned.softened_gate_discount_factor !== undefined) {
+        cleaned.softened_gate_discount_factor = Number(cleaned.softened_gate_discount_factor);
+      }
+      if (cleaned.weights) {
+        const cleanedWeights = { ...cleaned.weights };
+        for (const k of Object.keys(cleanedWeights)) {
+          cleanedWeights[k] = Number(cleanedWeights[k]);
+        }
+        cleaned.weights = cleanedWeights;
+      }
+      if (cleaned.adaptive_modifiers) {
+        const cleanedModifiers = { ...cleaned.adaptive_modifiers };
+        for (const regime of Object.keys(cleanedModifiers)) {
+          const subModifiers = { ...cleanedModifiers[regime] };
+          for (const k of Object.keys(subModifiers)) {
+            subModifiers[k] = Number(subModifiers[k]);
+          }
+          cleanedModifiers[regime] = subModifiers;
+        }
+        cleaned.adaptive_modifiers = cleanedModifiers;
+      }
+    }
+
+    return cleaned;
+  };
+
+  const handleSaveCategory = async (category: string, data: any) => {
+    try {
+      const sanitizedData = sanitizeCategoryData(category, data);
+      const res = await apiFetch(`/api/config/${category}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(sanitizedData),
+      });
+      if (res.ok) {
+        const updatedConfig = await res.json();
+        if (updatedConfig) {
+          prevConfigRef.current = updatedConfig;
+          if (updatedConfig.general) setGeneralConfig(updatedConfig.general);
+          if (updatedConfig.ml_settings) setMlConfig(updatedConfig.ml_settings);
+          if (updatedConfig.sentiment_settings) setSentimentConfig(updatedConfig.sentiment_settings);
+          if (updatedConfig.risk_management) setRiskConfig(updatedConfig.risk_management);
+          if (updatedConfig.market_structure) setMsConfig(updatedConfig.market_structure);
+          if (updatedConfig.gate_scoring) setGateScoringConfig(updatedConfig.gate_scoring);
+        }
+        onRefresh();
+        alert(`Success: ${category.toUpperCase()} parameters successfully committed to DB.`);
+      }
+    } catch (e) {
+      alert("Failed to commit settings, check server connection.");
+    }
+  };
+
+  const handleSaveRiskAndGeneral = async () => {
+    try {
+      const sanitizedGeneral = sanitizeCategoryData("general", generalConfig);
+      const sanitizedRisk = sanitizeCategoryData("risk_management", riskConfig);
+      const resGeneral = await apiFetch(`/api/config/general`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(sanitizedGeneral),
+      });
+      const resRisk = await apiFetch(`/api/config/risk_management`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(sanitizedRisk),
+      });
+      if (resGeneral.ok && resRisk.ok) {
+        const updatedConfig = await resRisk.json();
+        if (updatedConfig) {
+          prevConfigRef.current = updatedConfig;
+          if (updatedConfig.general) setGeneralConfig(updatedConfig.general);
+          if (updatedConfig.risk_management) setRiskConfig(updatedConfig.risk_management);
+        }
+        onRefresh();
+        alert("Success: General & Risk Management parameters successfully committed to DB.");
+      } else {
+        alert("Failed to commit settings, check server connection.");
+      }
+    } catch (e) {
+      alert("Failed to commit settings, check server connection.");
+    }
+  };
+
+  const handleSaveAllCategories = async () => {
+    try {
+      const sanitizedGeneral = sanitizeCategoryData("general", generalConfig);
+      const sanitizedRisk = sanitizeCategoryData("risk_management", riskConfig);
+      const sanitizedMl = sanitizeCategoryData("ml_settings", mlConfig);
+      const sanitizedSentiment = sanitizeCategoryData("sentiment_settings", sentimentConfig);
+      const sanitizedMs = sanitizeCategoryData("market_structure", msConfig);
+      const sanitizedGate = sanitizeCategoryData("gate_scoring", gateScoringConfig);
+
+      const [resG, resR, resM, resS, resMS, resGS] = await Promise.all([
+        apiFetch(`/api/config/general`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(sanitizedGeneral) }),
+        apiFetch(`/api/config/risk_management`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(sanitizedRisk) }),
+        apiFetch(`/api/config/ml_settings`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(sanitizedMl) }),
+        apiFetch(`/api/config/sentiment_settings`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(sanitizedSentiment) }),
+        apiFetch(`/api/config/market_structure`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(sanitizedMs) }),
+        apiFetch(`/api/config/gate_scoring`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(sanitizedGate) }),
+      ]);
+
+      if (resG.ok && resR.ok && resM.ok && resS.ok && resMS.ok && resGS.ok) {
+        const latestConfig = await resGS.json();
+        if (latestConfig) {
+          prevConfigRef.current = latestConfig;
+          if (latestConfig.general) setGeneralConfig(latestConfig.general);
+          if (latestConfig.ml_settings) setMlConfig(latestConfig.ml_settings);
+          if (latestConfig.sentiment_settings) setSentimentConfig(latestConfig.sentiment_settings);
+          if (latestConfig.risk_management) setRiskConfig(latestConfig.risk_management);
+          if (latestConfig.market_structure) setMsConfig(latestConfig.market_structure);
+          if (latestConfig.gate_scoring) setGateScoringConfig(latestConfig.gate_scoring);
+        }
+        onRefresh();
+        alert("Success: ALL strategy parameters committed and hot-deployed!");
+      } else {
+        alert("Warning: One or more categories failed to save. Please check inputs.");
+      }
+    } catch (e) {
+      alert("Failed to commit strategy settings. Please check server connection.");
+    }
+  };
+
+  const setGateMode = (gateId: string, mode: "MANDATORY" | "WEIGHTED" | "BYPASSED") => {
+    const allAvailableIds = AVAILABLE_GATES.map((g) => g.id);
+    
+    // Calculate new mandatory gates list
+    let currentMandatory = generalConfig.mandatory_gates ? [...generalConfig.mandatory_gates] : [
+      "preflight", "timing", "structure", "atr", "regime_cooldown"
+    ];
+    if (mode === "MANDATORY") {
+      if (!currentMandatory.includes(gateId)) currentMandatory.push(gateId);
+    } else {
+      currentMandatory = currentMandatory.filter((id) => id !== gateId);
+    }
+
+    // Calculate new weighted gates list
+    let currentWeighted = generalConfig.weighted_gates ? [...generalConfig.weighted_gates] : [
+      "catboost", "regime", "trend", "volume", "vwap", "wedge", "orderflow", "squeeze", "orderbook", "volume_profile"
+    ];
+    if (mode === "WEIGHTED") {
+      if (!currentWeighted.includes(gateId)) currentWeighted.push(gateId);
+    } else {
+      currentWeighted = currentWeighted.filter((id) => id !== gateId);
+    }
+
+    // Synchronize with legacy lists for backward compatibility
+    const updatedRequired = [...currentMandatory, ...currentWeighted];
+    const updatedSkipped = allAvailableIds.filter((id) => !updatedRequired.includes(id));
+
+    setGeneralConfig({
+      ...generalConfig,
+      mandatory_gates: currentMandatory,
+      weighted_gates: currentWeighted,
+      required_gates: updatedRequired,
+      skipped_gates: updatedSkipped,
+    });
+  };
+
+  const handleSaveProfile = async () => {
+    if (!newProfileName.trim()) return;
+    try {
+      const activeConfig = getActiveConfigObject();
+      const res = await apiFetch("/api/config/profiles/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: newProfileName, config: activeConfig }),
+      });
+      if (res.ok) {
+        setNewProfileName("");
+        onRefresh();
+        alert(`Profile "${newProfileName}" successfully exported.`);
+      }
+    } catch (e) {
+      alert("Failed to save profile.");
+    }
+  };
+
+  const handleLoadProfile = async (name: string) => {
+    try {
+      const res = await apiFetch(`/api/config/profiles/load/${name}`, {
+        method: "POST",
+      });
+      if (res.ok) {
+        const loaded = await res.json();
+        setGeneralConfig(loaded.general);
+        setMlConfig(loaded.ml_settings);
+        setSentimentConfig(loaded.sentiment_settings);
+        setRiskConfig(loaded.risk_management);
+        if (loaded.market_structure) {
+          setMsConfig(loaded.market_structure);
+        }
+        onRefresh();
+        alert(`Strategy Profile "${name}" successfully compiled and hot-deployed.`);
+      }
+    } catch (e) {
+      alert("Failed to load profile.");
+    }
+  };
+
+  const handleDeleteProfile = async (name: string) => {
+    if (!confirm(`Are you sure you want to delete profile "${name}"?`)) return;
+    try {
+      const res = await apiFetch(`/api/config/profiles/${name}`, {
+        method: "DELETE",
+      });
+      if (res.ok) {
+        onRefresh();
+      }
+    } catch (e) {
+      alert("Failed to delete profile.");
+    }
+  };
+
+  const getActiveConfigObject = (): StrategyConfig => {
+    return {
+      ...config,
+      general: generalConfig,
+      ml_settings: mlConfig,
+      sentiment_settings: sentimentConfig,
+      risk_management: riskConfig,
+      market_structure: msConfig,
+      gate_scoring: gateScoringConfig,
+    };
+  };
+
+  const handleExportActiveToFile = () => {
+    try {
+      const activeConfig = getActiveConfigObject();
+      const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(activeConfig, null, 2));
+      const downloadAnchor = document.createElement('a');
+      downloadAnchor.setAttribute("href", dataStr);
+      downloadAnchor.setAttribute("download", `active_strategy_profile.json`);
+      document.body.appendChild(downloadAnchor);
+      downloadAnchor.click();
+      downloadAnchor.remove();
+    } catch (err) {
+      alert("Failed to export active configuration to file.");
+    }
+  };
+
+  const handleExportStoredToFile = (name: string) => {
+    try {
+      const profileConfig = profiles[name];
+      if (!profileConfig) {
+        alert("Profile not found.");
+        return;
+      }
+      const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(profileConfig, null, 2));
+      const downloadAnchor = document.createElement('a');
+      downloadAnchor.setAttribute("href", dataStr);
+      downloadAnchor.setAttribute("download", `${name.toLowerCase().replace(/\s+/g, "_")}_profile.json`);
+      document.body.appendChild(downloadAnchor);
+      downloadAnchor.click();
+      downloadAnchor.remove();
+    } catch (err) {
+      alert("Failed to export stored profile to file.");
+    }
+  };
+
+  const handleImportProfile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = async (event) => {
+      try {
+        const fileContent = event.target?.result as string;
+        const parsed = JSON.parse(fileContent);
+
+        if (!parsed.general || !parsed.ml_settings || !parsed.risk_management) {
+          alert("Invalid profile file structure. Missing required configuration sections.");
+          return;
+        }
+
+        const defaultName = file.name.replace(/\.[^/.]+$/, "").replace(/_/g, " ");
+        const name = prompt("Enter a name for this imported profile:", defaultName);
+        if (!name || !name.trim()) return;
+
+        const res = await apiFetch("/api/config/profiles/save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: name.trim(), config: parsed }),
+        });
+
+        if (res.ok) {
+          onRefresh();
+          alert(`Profile "${name}" successfully imported and saved.`);
+        } else {
+          alert("Failed to save imported profile to backend.");
+        }
+      } catch (err) {
+        alert("Failed to parse JSON file. Please ensure it is a valid JSON config.");
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = "";
+  };
+
+  const handleAddKeyword = () => {
+    if (!keywordInput.trim()) return;
+    const kw = keywordInput.trim();
+    if (sentimentConfig.critical_keywords.includes(kw)) return;
+
+    const updatedKw = [...sentimentConfig.critical_keywords, kw];
+    setSentimentConfig({ ...sentimentConfig, critical_keywords: updatedKw });
+    setKeywordInput("");
+  };
+
+  const handleRemoveKeyword = (kw: string) => {
+    const updatedKw = sentimentConfig.critical_keywords.filter((k) => k !== kw);
+    setSentimentConfig({ ...sentimentConfig, critical_keywords: updatedKw });
+  };
+
+  return (
+    <div className="bg-white border border-slate-200 shadow-sm rounded-2xl p-6 min-h-[500px] flex flex-col md:flex-row gap-8">
+      {/* Sidebar Tabs Selectors */}
+      <div className="md:w-1/4 flex flex-col gap-1 border-r border-slate-100 pr-4 flex-shrink-0" id="config-tabs-sidebar">
+        <button
+          onClick={() => setActiveTab("general")}
+          className={`flex items-center gap-3 px-4 py-3 rounded-lg text-xs font-sans font-semibold transition-all duration-150 cursor-pointer ${
+            activeTab === "general" ? "bg-indigo-50 text-indigo-700 border border-indigo-100 shadow-sm" : "text-slate-500 hover:text-slate-700 hover:bg-slate-50"
+          }`}
+        >
+          <Sliders className="w-4 h-4" />
+          General Strategy Setup
+        </button>
+
+        <button
+          onClick={() => setActiveTab("risk")}
+          className={`flex items-center gap-3 px-4 py-3 rounded-lg text-xs font-sans font-semibold transition-all duration-150 cursor-pointer ${
+            activeTab === "risk" ? "bg-indigo-50 text-indigo-700 border border-indigo-100 shadow-sm" : "text-slate-500 hover:text-slate-700 hover:bg-slate-50"
+          }`}
+        >
+          <Shield className="w-4 h-4" />
+          Risk & Safeguards
+        </button>
+
+        <button
+          onClick={() => setActiveTab("ml")}
+          className={`flex items-center gap-3 px-4 py-3 rounded-lg text-xs font-sans font-semibold transition-all duration-150 cursor-pointer ${
+            activeTab === "ml" ? "bg-indigo-50 text-indigo-700 border border-indigo-100 shadow-sm" : "text-slate-500 hover:text-slate-700 hover:bg-slate-50"
+          }`}
+        >
+          <Cpu className="w-4 h-4" />
+          CatBoost AI Thresholds
+        </button>
+
+        <button
+          onClick={() => setActiveTab("sentiment")}
+          className={`flex items-center gap-3 px-4 py-3 rounded-lg text-xs font-sans font-semibold transition-all duration-150 cursor-pointer ${
+            activeTab === "sentiment" ? "bg-indigo-50 text-indigo-700 border border-indigo-100 shadow-sm" : "text-slate-500 hover:text-slate-700 hover:bg-slate-50"
+          }`}
+        >
+          <Globe className="w-4 h-4" />
+          Sentiment & News Filter
+        </button>
+
+        <button
+          onClick={() => setActiveTab("market_structure")}
+          className={`flex items-center gap-3 px-4 py-3 rounded-lg text-xs font-sans font-semibold transition-all duration-150 cursor-pointer ${
+            activeTab === "market_structure" ? "bg-indigo-50 text-indigo-700 border border-indigo-100 shadow-sm" : "text-slate-500 hover:text-slate-700 hover:bg-slate-50"
+          }`}
+        >
+          <TrendingUp className="w-4 h-4" />
+          Market Structure Setup
+        </button>
+
+        <button
+          onClick={() => setActiveTab("gate_scoring" as any)}
+          className={`flex items-center gap-3 px-4 py-3 rounded-lg text-xs font-sans font-semibold transition-all duration-150 cursor-pointer ${
+            activeTab === ("gate_scoring" as any) ? "bg-indigo-50 text-indigo-700 border border-indigo-100 shadow-sm" : "text-slate-500 hover:text-slate-700 hover:bg-slate-50"
+          }`}
+        >
+          <Layers className="w-4 h-4" />
+          Weighted Gate Scoring
+        </button>
+
+        <button
+          onClick={() => setActiveTab("profiles")}
+          className={`flex items-center gap-3 px-4 py-3 rounded-lg text-xs font-sans font-semibold transition-all duration-150 cursor-pointer ${
+            activeTab === "profiles" ? "bg-indigo-50 text-indigo-700 border border-indigo-100 shadow-sm" : "text-slate-500 hover:text-slate-700 hover:bg-slate-50"
+          }`}
+        >
+          <FolderOpen className="w-4 h-4" />
+          Strategy Profiles
+        </button>
+
+        <button
+          onClick={() => setActiveTab("history")}
+          className={`flex items-center gap-3 px-4 py-3 rounded-lg text-xs font-sans font-semibold transition-all duration-150 cursor-pointer ${
+            activeTab === "history" ? "bg-indigo-50 text-indigo-700 border border-indigo-100 shadow-sm" : "text-slate-500 hover:text-slate-700 hover:bg-slate-50"
+          }`}
+        >
+          <History className="w-4 h-4" />
+          Rollback Audit History
+        </button>
+
+        <div className="mt-auto pt-6 border-t border-slate-100">
+          <button
+            onClick={handleSaveAllCategories}
+            className="w-full flex items-center justify-center gap-2 px-4 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-sans font-bold shadow-md hover:shadow-indigo-500/20 transition-all cursor-pointer"
+          >
+            <CheckCircle className="w-4 h-4" />
+            Commit All Strategy Parameters
+          </button>
+        </div>
+      </div>
+
+      {/* Main Form Fields Container */}
+      <div className="flex-1" id="config-form-content">
+        {/* ================= GENERAL STRATEGY SETUP TAB ================= */}
+        {activeTab === "general" && (
+          <div className="space-y-6">
+            <div>
+              <h3 className="font-sans font-bold text-sm text-slate-800">General Strategy Setup</h3>
+              <p className="text-xs text-slate-400 font-sans mt-1">Configure system execution environment, price feeds, indicator periods, timing windows, and entry checklist gates.</p>
+            </div>
+
+            {/* Section 1: Execution Mode */}
+            <div className="bg-slate-50 border border-slate-200/60 rounded-xl p-4 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 shadow-sm">
+              <div className="max-w-xl">
+                <h4 className="text-xs font-bold font-sans text-slate-700 flex items-center gap-1.5 uppercase">
+                  <Sliders className="w-4 h-4 text-indigo-500" />
+                  Execution Environment Mode
+                </h4>
+                <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                  Toggle between simulated paper execution with zero financial risk (where order fills, taker/maker fees, and GST are mathematically simulated on live order books) and real live capital trading on your Delta Exchange India account.
+                </p>
+              </div>
+              <div className="flex gap-2 flex-shrink-0">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const res = await apiFetch("/api/trading/toggle-paper-mode", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ is_paper_trading: true }),
+                      });
+                      if (res.ok) {
+                        onRefresh();
+                        alert("Environment successfully toggled to PAPER TRADING.");
+                      }
+                    } catch (e) {
+                      alert("Failed to toggle mode.");
+                    }
+                  }}
+                  className={`px-4 py-2 text-xs font-semibold rounded-lg border transition-all cursor-pointer ${
+                    generalConfig.is_paper_trading
+                      ? "bg-amber-100 border-amber-200 text-amber-800"
+                      : "bg-white border-slate-200 text-slate-500 hover:text-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  Paper Trading
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const res = await apiFetch("/api/trading/toggle-paper-mode", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ is_paper_trading: false }),
+                      });
+                      if (res.ok) {
+                        onRefresh();
+                        alert("Environment successfully toggled to LIVE ACCOUNT.");
+                      }
+                    } catch (e) {
+                      alert("Failed to toggle mode.");
+                    }
+                  }}
+                  className={`px-4 py-2 text-xs font-semibold rounded-lg border transition-all cursor-pointer ${
+                    !generalConfig.is_paper_trading
+                      ? "bg-rose-600 border-rose-600 text-white"
+                      : "bg-white border-slate-200 text-slate-500 hover:text-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  Live Account
+                </button>
+              </div>
+            </div>
+
+            {/* Section 2: Feed & Timeframe */}
+            <div className="border border-slate-200/80 rounded-xl p-5 space-y-4 bg-white shadow-sm">
+              <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider font-sans border-b border-slate-100 pb-2">
+                Data Feed & Regime Timeframes
+              </h4>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Price Data Feed Source</label>
+                  <select
+                    value={generalConfig.data_feed_source !== undefined ? generalConfig.data_feed_source : "BINANCE"}
+                    onChange={(e) => setGeneralConfig({ ...generalConfig, data_feed_source: e.target.value as "BINANCE" | "DELTA_EXCHANGE" })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-sans"
+                    id="config-data-feed-source"
+                  >
+                    <option value="BINANCE">Binance Spot Feed (Standard / High Liquidity)</option>
+                    <option value="DELTA_EXCHANGE">Delta Exchange Perpetual Feed (Native / Delta Spot)</option>
+                  </select>
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    The external price feed used to drive real-time ticker feeds, aggregate candle records, and evaluate technical breakout indicators. Binance Spot provides deep global retail liquidity reference points, while Delta Exchange provides native local execution price alignment.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Market Regime Candle Interval</label>
+                  <select
+                    value={generalConfig.regime_candle_interval_minutes !== undefined ? generalConfig.regime_candle_interval_minutes : 3}
+                    onChange={(e) => setGeneralConfig({ ...generalConfig, regime_candle_interval_minutes: parseInt(e.target.value) || 3 })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-sans"
+                    id="config-regime-candle-interval"
+                  >
+                    <option value="1">1 Minute (Standard / Sensitive)</option>
+                    <option value="3">3 Minutes (Optimized / Balanced)</option>
+                    <option value="5">5 Minutes (Conservative / Less Noise)</option>
+                    <option value="10">10 Minutes (Macro Trend View)</option>
+                  </select>
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Specifies the candle timeframe interval used for calculating standard deviations, rolling VWAP bands, and market regime direction locks. Higher values (like 3m or 5m) filter out short-term random noise, boosting trade probability.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Section 3: Indicators & Order Book Thresholds */}
+            <div className="border border-slate-200/80 rounded-xl p-5 space-y-4 bg-white shadow-sm">
+              <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider font-sans border-b border-slate-100 pb-2">
+                Breakout Indicators & Liquidity Depth Filters
+              </h4>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Relative Volume Threshold (x)</label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min="0.1"
+                    value={generalConfig.relative_volume_threshold}
+                    onChange={(e) => setGeneralConfig({ ...generalConfig, relative_volume_threshold: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                    id="config-relative-volume-threshold"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Minimum volume multiplier above the 20-period simple moving average required to validate key levels breakout. Prevents entering trades on low-volume false breakouts.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">ADX Trend Strength Threshold</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0.0"
+                    max="100.0"
+                    value={generalConfig.adx_threshold}
+                    onChange={(e) => setGeneralConfig({ ...generalConfig, adx_threshold: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                    id="config-adx-threshold"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Minimum value of the 14-period Average Directional Index (ADX) required to verify a solid structural trend. Values above 22 confirm sufficient macro-momentum to support break-out trades.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Regime Macro Slope Lookback</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="1"
+                    max="50"
+                    value={generalConfig.regime_macro_slope_lookback !== undefined ? generalConfig.regime_macro_slope_lookback : 5}
+                    onChange={(e) => setGeneralConfig({ ...generalConfig, regime_macro_slope_lookback: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                    id="config-regime-slope-lookback"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Lookback window (in aggregated periods) to calculate the rate of change of EMA 100/50. Default is 5.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Regime Macro Slope Threshold</label>
+                  <input
+                    type="number"
+                    step="0.0001"
+                    min="0.0000"
+                    max="0.0100"
+                    value={generalConfig.regime_macro_slope_threshold !== undefined ? generalConfig.regime_macro_slope_threshold : 0.0005}
+                    onChange={(e) => setGeneralConfig({ ...generalConfig, regime_macro_slope_threshold: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                    id="config-regime-slope-threshold"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Threshold below which the macro trend EMA is considered flat. Default is 0.0005.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Regime Ribbon Compression Threshold</label>
+                  <input
+                    type="number"
+                    step="0.0001"
+                    min="0.0000"
+                    max="0.0200"
+                    value={generalConfig.regime_ribbon_compression_threshold !== undefined ? generalConfig.regime_ribbon_compression_threshold : 0.0015}
+                    onChange={(e) => setGeneralConfig({ ...generalConfig, regime_ribbon_compression_threshold: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                    id="config-regime-compression-threshold"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Threshold standard deviation of EMAs (9, 21, 50) relative to price below which they are considered compressed/tangled. Default is 0.0015.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Order Book Min Depth (BTC)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0.1"
+                    value={generalConfig.order_book_min_depth}
+                    onChange={(e) => setGeneralConfig({ ...generalConfig, order_book_min_depth: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                    id="config-order-book-min-depth"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Minimum top-10 ask/bid level cumulative depth in BTC required to execute. Protects trades from massive slippage in illiquid order books during extreme sudden market crashes.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Order Book Max Imbalance</label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min="0.0"
+                    max="1.0"
+                    value={generalConfig.order_book_max_imbalance}
+                    onChange={(e) => setGeneralConfig({ ...generalConfig, order_book_max_imbalance: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                    id="config-order-book-max-imbalance"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Maximum allowed imbalance between buy and sell order books. (e.g. 0.35 limits excess opposite-side pressure to 35% to prevent entering right before an immediate order wall reversion).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Order Book Max Spoof Risk (%)</label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="100"
+                    value={generalConfig.order_book_max_spoof_risk !== undefined ? generalConfig.order_book_max_spoof_risk : 70}
+                    onChange={(e) => setGeneralConfig({ ...generalConfig, order_book_max_spoof_risk: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                    id="config-order-book-max-spoof-risk"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Spoof risk limit (1-100%). If risk exceeds this threshold, the imbalance gate applies tightening to the imbalance threshold to neutralize fake order walls. (Standard: 70%).
+                  </p>
+                </div>
+
+                <div className="space-y-2 flex flex-col justify-end pb-1">
+                  <label className="flex items-center gap-2.5 cursor-pointer font-sans select-none">
+                    <input
+                      type="checkbox"
+                      checked={generalConfig.enable_orderflow_softening !== false}
+                      onChange={(e) => setGeneralConfig({ ...generalConfig, enable_orderflow_softening: e.target.checked })}
+                      className="rounded border-slate-300 bg-white text-indigo-600 focus:ring-indigo-400 h-4 w-4 cursor-pointer"
+                      id="config-enable-orderflow-softening"
+                    />
+                    <span className="text-xs font-semibold text-slate-700">Enable Real-time Order Flow Softening</span>
+                  </label>
+                  <p className="text-[10px] text-slate-400 leading-relaxed pl-6.5">
+                    Allows extreme real-time order book imbalance or high taker buy/sell ratios (highly localized buy/sell pressure) to dynamically bypass or "soften" trend and regime gates, allowing fast breakout entries.
+                  </p>
+                </div>
+
+                {generalConfig.enable_orderflow_softening !== false && (
+                  <div className="space-y-1.5 pl-6.5">
+                    <label className="block text-xs font-semibold text-slate-700">Order Flow Softening Percentage (%)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="1"
+                      value={generalConfig.orderflow_softening_percent !== undefined ? generalConfig.orderflow_softening_percent : 10}
+                      onChange={(e) => setGeneralConfig({ ...generalConfig, orderflow_softening_percent: parseInputNumber(e.target.value) })}
+                      className="w-full text-xs rounded border border-slate-300 px-3 py-1.5 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 bg-white"
+                    />
+                    <p className="text-[9px] text-slate-400">
+                      Reduces Trend ADX and Relative Volume requirements by this percentage when localized order flow pressure triggers. E.g., at 10%, Volume threshold of 1.3 reduces to 1.17, ADX threshold of 22.0 reduces to 19.8.
+                    </p>
+                  </div>
+                )}
+
+                <div className="space-y-2 flex flex-col justify-end pb-1">
+                  <label className="flex items-center gap-2.5 cursor-pointer font-sans select-none">
+                    <input
+                      type="checkbox"
+                      checked={generalConfig.enable_block_logging !== false}
+                      onChange={(e) => setGeneralConfig({ ...generalConfig, enable_block_logging: e.target.checked })}
+                      className="rounded border-slate-300 bg-white text-indigo-600 focus:ring-indigo-400 h-4 w-4 cursor-pointer"
+                    />
+                    <span className="text-xs font-semibold text-slate-700">Enable 1-Min Checklist Block Logging</span>
+                  </label>
+                  <p className="text-[10px] text-slate-400 leading-relaxed pl-6.5">
+                    Actively logs standard polling checklists and any disqualified checkpoint gates to the terminal/file log every single minute. Helps with diagnostics and verification.
+                  </p>
+                </div>
+
+                <div className="space-y-2 flex flex-col justify-end pb-1">
+                  <label className="flex items-center gap-2.5 cursor-pointer font-sans select-none">
+                    <input
+                      type="checkbox"
+                      checked={generalConfig.enable_trade_logging !== false}
+                      onChange={(e) => setGeneralConfig({ ...generalConfig, enable_trade_logging: e.target.checked })}
+                      className="rounded border-slate-300 bg-white text-indigo-600 focus:ring-indigo-400 h-4 w-4 cursor-pointer"
+                      id="config-enable-trade-logging"
+                    />
+                    <span className="text-xs font-semibold text-slate-700">Enable Comprehensive Trade Logging</span>
+                  </label>
+                  <p className="text-[10px] text-slate-400 leading-relaxed pl-6.5">
+                    Actively records all trade execution details, final parameters (SL, TP, ATR), and complete entry checkpoint gates status into the backend file <code className="bg-slate-100 text-indigo-600 font-mono text-[9px] px-1 py-0.5 rounded">trade_log</code> at entry/exit.
+                  </p>
+                </div>
+
+                <div className="space-y-2 flex flex-col justify-end pb-1">
+                  <label className="flex items-center gap-2.5 cursor-pointer font-sans select-none">
+                    <input
+                      type="checkbox"
+                      checked={generalConfig.require_volume_profile_in_ranging !== false}
+                      onChange={(e) => setGeneralConfig({ ...generalConfig, require_volume_profile_in_ranging: e.target.checked })}
+                      className="rounded border-slate-300 bg-white text-indigo-600 focus:ring-indigo-400 h-4 w-4 cursor-pointer"
+                      id="config-require-vp-ranging"
+                    />
+                    <span className="text-xs font-semibold text-slate-700">Require MTF Volume Profiling in Range-Bound</span>
+                  </label>
+                  <p className="text-[10px] text-slate-400 leading-relaxed pl-6.5">
+                    Enforces the Multi-Timeframe Volume Profiling (Horizontal Liquidity) gate as a strict, mandatory filter when the market is in a Range-Bound regime. When active, entries are strictly blocked if they are trading directly into heavy overhead/underhead order walls or if there is no high breakout volume.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Section 4: Timing & Session Windows */}
+            <div className="border border-slate-200/80 rounded-xl p-5 space-y-4 bg-white shadow-sm">
+              <div>
+                <h4 className="text-xs font-bold font-sans text-slate-700 uppercase flex items-center gap-1.5">
+                  <Clock className="w-4 h-4 text-indigo-500" />
+                  Trading Engine Session Timing Windows (IST)
+                </h4>
+                <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                  Configure active Indian Standard Time (IST) sessions during which automated trades are permitted. Disable periods of low volatility (e.g. dead liquidity hours) or weekends to minimize sideways churn and slippages.
+                </p>
+              </div>
+
+              <div className="space-y-3 bg-slate-50 border border-slate-200/60 rounded-xl p-4">
+                {(generalConfig.timing_windows || []).map((win, idx) => (
+                  <div key={win.id || idx} className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4 p-3 bg-white border border-slate-100 rounded-lg hover:shadow-sm transition-all">
+                    <div className="flex items-start gap-3 select-none">
+                      <input
+                        type="checkbox"
+                        checked={win.allowed}
+                        onChange={() => {
+                          const updated = (generalConfig.timing_windows || []).map(w => w.id === win.id ? { ...w, allowed: !w.allowed } : w);
+                          setGeneralConfig({ ...generalConfig, timing_windows: updated });
+                        }}
+                        className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 h-4 w-4 shrink-0 cursor-pointer"
+                        id={`timing-allow-${win.id}`}
+                      />
+                      <div className="space-y-0.5">
+                        <span className={`text-xs font-semibold ${win.allowed ? "text-slate-800" : "text-slate-500 line-through decoration-slate-300"}`}>
+                          {win.name}
+                        </span>
+                        <p className="text-[10px] text-slate-400 max-w-sm">
+                          {win.description}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0 self-end md:self-auto">
+                      <span className="text-[10px] font-mono text-slate-400 uppercase">IST Hours:</span>
+                      <input
+                        type="time"
+                        value={win.start_time}
+                        onChange={(e) => {
+                          const updated = (generalConfig.timing_windows || []).map(w => w.id === win.id ? { ...w, start_time: e.target.value } : w);
+                          setGeneralConfig({ ...generalConfig, timing_windows: updated });
+                        }}
+                        className="bg-slate-50 hover:bg-slate-100/50 border border-slate-200 rounded px-2 py-1 text-xs text-slate-700 font-mono focus:ring-1 focus:ring-indigo-400 outline-none transition-all"
+                        disabled={win.id === "weekends"}
+                      />
+                      <span className="text-slate-400 text-xs">—</span>
+                      <input
+                        type="time"
+                        value={win.end_time}
+                        onChange={(e) => {
+                          const updated = (generalConfig.timing_windows || []).map(w => w.id === win.id ? { ...w, end_time: e.target.value } : w);
+                          setGeneralConfig({ ...generalConfig, timing_windows: updated });
+                        }}
+                        className="bg-slate-50 hover:bg-slate-100/50 border border-slate-200 rounded px-2 py-1 text-xs text-slate-700 font-mono focus:ring-1 focus:ring-indigo-400 outline-none transition-all"
+                        disabled={win.id === "weekends"}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Section 5: Active Trading Evaluation Gates */}
+            <div className="border border-slate-200/80 rounded-xl p-5 space-y-4 bg-white shadow-sm">
+              <div>
+                <h4 className="text-xs font-bold font-sans text-slate-700 uppercase flex items-center gap-1.5">
+                  <Sparkles className="w-4 h-4 text-indigo-500" />
+                  Active Trading Evaluation Gates (Required Gates)
+                </h4>
+                <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                  Select which validation gates must pass to permit trade execution. Ticked gates are active and enforced. Unticked gates are bypassed and will always evaluate as TRUE (BYPASS), allowing them to never block signal execution. Align safety and tactical gates to your active test session needs.
+                </p>
+              </div>
+
+              {/* Regime-Adaptive Gate Adaptation Control Card */}
+              <div className="p-4 rounded-xl border border-indigo-200/80 bg-gradient-to-br from-indigo-50/40 via-white to-slate-50 shadow-xs space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-indigo-100">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-bold text-indigo-900 uppercase font-sans">
+                        Market Regime-Adaptive Gate Adaptation
+                      </span>
+                      <span className={`text-[9px] font-bold px-2 py-0.5 rounded-full ${
+                        generalConfig.regime_adaptive_gates_enabled
+                          ? "bg-emerald-100 text-emerald-800 border border-emerald-200"
+                          : "bg-slate-100 text-slate-500 border border-slate-200"
+                      }`}>
+                        {generalConfig.regime_adaptive_gates_enabled ? "ADAPTIVE ENFORCEMENT ACTIVE" : "OFF (STATIC ENFORCEMENT)"}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      Dynamically upgrades or relaxes gate enforcement mode (Strict vs. Weighted) according to real-time Market Regime changes (e.g. Range-Bound chop, Volatility spikes, or Strong Trends).
+                    </p>
+                  </div>
+
+                  <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={!!generalConfig.regime_adaptive_gates_enabled}
+                      onChange={(e) =>
+                        setGeneralConfig({
+                          ...generalConfig,
+                          regime_adaptive_gates_enabled: e.target.checked,
+                        })
+                      }
+                      className="sr-only peer"
+                    />
+                    <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-indigo-600"></div>
+                  </label>
+                </div>
+
+                {generalConfig.regime_adaptive_gates_enabled && (
+                  <div className="space-y-4 pt-1">
+                    <div className="bg-indigo-50/60 p-3 rounded-lg border border-indigo-100 text-[11px] text-slate-600 flex items-start gap-2">
+                      <div className="text-indigo-600 font-bold shrink-0 mt-0.5">ℹ️</div>
+                      <p className="leading-relaxed">
+                        <strong className="text-indigo-900 font-bold">How Per-Regime Gate Adaptation Works:</strong> Select a Market Regime below to customize gate modes (STRICT, Weighted, or Bypassed). Gates left on <strong className="text-slate-800 font-bold">Default</strong> will automatically fall back to your <strong className="text-slate-800 font-bold">Global Static Gate Parameters</strong>.
+                      </p>
+                    </div>
+
+                    {/* Per-Regime Gate Custom Override Matrix */}
+                    <div className="mt-2 space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div>
+                          <span className="text-xs font-bold text-slate-800 uppercase font-sans">
+                            Per-Regime Custom Gate Overrides
+                          </span>
+                          <p className="text-[10px] text-slate-500">
+                            Configure individual gate enforcement modes (Strict / Weighted / Bypassed) for each specific Market Regime & Trend.
+                          </p>
+                        </div>
+                        <span className="text-[10px] text-indigo-700 font-mono bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200 font-semibold self-start sm:self-auto">
+                          Active Regime Tab: {selectedRegimeTab}
+                        </span>
+                      </div>
+
+                      {/* Regime Tabs */}
+                      <div className="flex flex-wrap gap-1.5 bg-slate-100/80 p-1 rounded-lg border border-slate-200 text-[11px]">
+                        {[
+                          { id: "STRONG_UPTREND", label: "Strong Uptrend", color: "text-emerald-700" },
+                          { id: "STRONG_DOWNTREND", label: "Strong Downtrend", color: "text-rose-700" },
+                          { id: "RANGE_BOUND", label: "Range-Bound Chop", color: "text-amber-700" },
+                          { id: "HIGH_VOLATILITY", label: "High Volatility", color: "text-purple-700" },
+                          { id: "LOW_VOLATILITY", label: "Low Volatility", color: "text-slate-700" },
+                        ].map((tab) => (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            onClick={() => setSelectedRegimeTab(tab.id as any)}
+                            className={`px-2.5 py-1 rounded-md font-semibold font-sans transition-all ${
+                              selectedRegimeTab === tab.id
+                                ? "bg-white text-slate-900 shadow-xs border border-slate-200"
+                                : "text-slate-500 hover:text-slate-800 hover:bg-slate-200/50"
+                            }`}
+                          >
+                            <span className={selectedRegimeTab === tab.id ? tab.color : ""}>{tab.label}</span>
+                          </button>
+                        ))}
+                      </div>
+
+                      {/* Gate Override Matrix Table */}
+                      <div className="bg-white rounded-lg border border-slate-200 overflow-hidden shadow-2xs">
+                        <div className="divide-y divide-slate-100 text-[11px]">
+                          {AVAILABLE_GATES.map((gate) => {
+                            const regimeOverrides = generalConfig.regime_gate_overrides?.[selectedRegimeTab] || {};
+                            const isMandatory = regimeOverrides.mandatory_gates?.includes(gate.id);
+                            const isWeighted = regimeOverrides.weighted_gates?.includes(gate.id);
+                            const isBypassed = regimeOverrides.bypassed_gates?.includes(gate.id);
+                            const currentMode = isMandatory ? "MANDATORY" : isWeighted ? "WEIGHTED" : isBypassed ? "BYPASSED" : "DEFAULT";
+
+                            const handleModeChange = (mode: "DEFAULT" | "MANDATORY" | "WEIGHTED" | "BYPASSED") => {
+                              const overrides = { ...(generalConfig.regime_gate_overrides || {}) };
+                              const regimeObj = { ...(overrides[selectedRegimeTab] || {}) };
+
+                              let mandatory = (regimeObj.mandatory_gates || []).filter(id => id !== gate.id);
+                              let weighted = (regimeObj.weighted_gates || []).filter(id => id !== gate.id);
+                              let bypassed = (regimeObj.bypassed_gates || []).filter(id => id !== gate.id);
+
+                              if (mode === "MANDATORY") mandatory.push(gate.id);
+                              else if (mode === "WEIGHTED") weighted.push(gate.id);
+                              else if (mode === "BYPASSED") bypassed.push(gate.id);
+
+                              overrides[selectedRegimeTab] = {
+                                mandatory_gates: mandatory,
+                                weighted_gates: weighted,
+                                bypassed_gates: bypassed,
+                              };
+
+                              setGeneralConfig({
+                                ...generalConfig,
+                                regime_gate_overrides: overrides,
+                              });
+                            };
+
+                            return (
+                              <div key={gate.id} className="p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-slate-50/80 transition-colors">
+                                <div className="space-y-0.5">
+                                  <div className="flex items-center gap-2">
+                                    <span className="font-semibold text-slate-800">{gate.label}</span>
+                                    {gate.id === "ema100" && (
+                                      <span className="text-[9px] font-bold bg-indigo-100 text-indigo-800 px-1.5 py-0.2 rounded border border-indigo-200">
+                                        Overextension Protection
+                                      </span>
+                                    )}
+                                    <span className="text-[9px] font-mono text-slate-400">({gate.id})</span>
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg border border-slate-200 text-[10px] shrink-0 self-start sm:self-auto">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleModeChange("DEFAULT")}
+                                    className={`px-2 py-0.5 rounded font-bold transition-all ${
+                                      currentMode === "DEFAULT"
+                                        ? "bg-slate-700 text-white shadow-xs"
+                                        : "text-slate-600 hover:text-slate-900"
+                                    }`}
+                                  >
+                                    Default
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleModeChange("MANDATORY")}
+                                    className={`px-2 py-0.5 rounded font-bold transition-all ${
+                                      currentMode === "MANDATORY"
+                                        ? "bg-rose-600 text-white shadow-xs"
+                                        : "text-slate-600 hover:text-rose-700"
+                                    }`}
+                                  >
+                                    STRICT
+                                  </button>
+                                  {gate.supportsWeight && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleModeChange("WEIGHTED")}
+                                      className={`px-2 py-0.5 rounded font-bold transition-all ${
+                                        currentMode === "WEIGHTED"
+                                          ? "bg-indigo-600 text-white shadow-xs"
+                                          : "text-slate-600 hover:text-indigo-700"
+                                      }`}
+                                    >
+                                      Weighted
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleModeChange("BYPASSED")}
+                                    className={`px-2 py-0.5 rounded font-bold transition-all ${
+                                      currentMode === "BYPASSED"
+                                        ? "bg-amber-600 text-white shadow-xs"
+                                        : "text-slate-600 hover:text-amber-700"
+                                    }`}
+                                  >
+                                    Bypassed
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 bg-slate-50 border border-slate-200/60 rounded-xl p-4">
+                {AVAILABLE_GATES.map((gate) => {
+                  const isMandatory = (generalConfig.mandatory_gates || []).includes(gate.id);
+                  const isWeighted = gate.supportsWeight && (generalConfig.weighted_gates || []).includes(gate.id);
+                  const isBypassed = !isMandatory && !isWeighted;
+
+                  return (
+                    <div
+                      key={gate.id}
+                      className="flex flex-col gap-2 p-3 rounded-lg border bg-white border-slate-200/70 shadow-sm transition-all"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-sans font-semibold text-slate-700">
+                          {gate.label}
+                        </span>
+                        <span className={`text-[9px] font-sans font-bold px-1.5 py-0.5 rounded-full ${
+                          isMandatory
+                            ? "bg-rose-50 text-rose-600 border border-rose-100"
+                            : isWeighted
+                            ? "bg-indigo-50 text-indigo-600 border border-indigo-100"
+                            : "bg-slate-100 text-slate-500 border border-slate-200"
+                        }`}>
+                          {isMandatory ? "STRICT" : isWeighted ? "WEIGHTED" : "BYPASSED"}
+                        </span>
+                      </div>
+                      
+                      <div className={`grid ${gate.supportsWeight ? "grid-cols-3" : "grid-cols-2"} gap-1 bg-slate-50 p-0.5 rounded-lg border border-slate-100`}>
+                        <button
+                          type="button"
+                          onClick={() => setGateMode(gate.id, "MANDATORY")}
+                          className={`text-[10px] font-sans font-medium py-1 rounded transition-all cursor-pointer ${
+                            isMandatory
+                              ? "bg-rose-500 text-white shadow-sm font-semibold"
+                              : "text-slate-500 hover:text-slate-800 hover:bg-slate-100"
+                          }`}
+                        >
+                          Strict
+                        </button>
+                        {gate.supportsWeight && (
+                          <button
+                            type="button"
+                            onClick={() => setGateMode(gate.id, "WEIGHTED")}
+                            className={`text-[10px] font-sans font-medium py-1 rounded transition-all cursor-pointer ${
+                              isWeighted
+                                ? "bg-indigo-600 text-white shadow-sm font-semibold"
+                                : "text-slate-500 hover:text-slate-800 hover:bg-slate-100"
+                            }`}
+                          >
+                            Weighted
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setGateMode(gate.id, "BYPASSED")}
+                          className={`text-[10px] font-sans font-medium py-1 rounded transition-all cursor-pointer ${
+                            isBypassed
+                              ? "bg-slate-400 text-white shadow-sm font-semibold"
+                              : "text-slate-400 hover:text-slate-600 hover:bg-slate-100"
+                          }`}
+                        >
+                          Bypass
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Commit Button */}
+            <div className="border-t border-slate-200 pt-5 flex justify-end">
+              <button
+                onClick={() => handleSaveCategory("general", generalConfig)}
+                className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-sans font-semibold px-5 py-2.5 rounded-lg transition-colors duration-150 cursor-pointer shadow-sm"
+              >
+                COMMIT GENERAL PARAMETERS
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ================= RISK MANAGEMENT TAB ================= */}
+        {activeTab === "risk" && (
+          <div className="space-y-6">
+            <div>
+              <h3 className="font-sans font-bold text-sm text-slate-800">Risk Management & Protective Safeguards</h3>
+              <p className="text-xs text-slate-400 font-sans mt-1">Configure position scaling, dynamic volatility-based stops, reward targets, trailing mechanisms, and circuit breakers.</p>
+            </div>
+
+            {/* Section 1: Position Sizing & Leverage */}
+            <div className="border border-slate-200/80 rounded-xl p-5 space-y-4 bg-white shadow-sm">
+              <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider font-sans border-b border-slate-100 pb-2">
+                Position Sizing & Capital Leverage
+              </h4>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5 text-slate-600">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Default Trading Quantity (BTC)</label>
+                  <input
+                    type="number"
+                    step="0.0001"
+                    min="0.0001"
+                    value={riskConfig.default_quantity_btc}
+                    onChange={(e) => setRiskConfig({ ...riskConfig, default_quantity_btc: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                    id="config-default-quantity-btc"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Standard trade position volume size in BTC used for automatic breakout signal execution and manual UI orders (e.g. 0.001 BTC scales exposure accordingly).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Risk Per Trade (%)</label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    value={riskConfig.risk_per_trade_pct}
+                    onChange={(e) => setRiskConfig({ ...riskConfig, risk_per_trade_pct: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Percentage of overall account capital risked per individual trade based on stop loss distance (Recommended: 0.5% - 1.0% to keep drawdowns small).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Max Risk Per Trade (%)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={riskConfig.max_risk_per_trade_pct}
+                    onChange={(e) => setRiskConfig({ ...riskConfig, max_risk_per_trade_pct: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Absolute maximum limit of account capital permitted to be risked on any single trade's stop-loss under high volatility.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Max Trades Per Day</label>
+                  <input
+                    type="number"
+                    value={generalConfig.max_trades_per_day}
+                    onChange={(e) => setGeneralConfig({ ...generalConfig, max_trades_per_day: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Hard daily limit on the total number of trades executed by the bot. Prevents overtrading and protects capital during erratic, choppy consolidation (Standard: 8).
+                  </p>
+                </div>
+
+                <div className="space-y-2 col-span-1 md:col-span-2 bg-indigo-50/40 border border-indigo-100/50 rounded-xl p-4 mt-1">
+                  <div className="flex justify-between items-center">
+                    <label className="text-xs font-semibold text-indigo-950 font-sans uppercase tracking-wider flex items-center gap-1.5">
+                      <TrendingUp className="w-3.5 h-3.5 text-indigo-500" />
+                      Target Leverage
+                    </label>
+                    <span className="font-mono text-xs font-bold bg-indigo-100 text-indigo-700 px-2.5 py-0.5 rounded-full">
+                      {riskConfig.leverage || 20}x
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-4 mt-2">
+                    <input
+                      type="range"
+                      min="1"
+                      max="100"
+                      step="1"
+                      value={riskConfig.leverage || 20}
+                      onChange={(e) => setRiskConfig({ ...riskConfig, leverage: parseInputNumber(e.target.value) })}
+                      className="flex-1 h-1.5 bg-indigo-100 rounded-lg appearance-none cursor-pointer accent-indigo-600"
+                    />
+                    <input
+                      type="number"
+                      min="1"
+                      max="100"
+                      value={riskConfig.leverage || 20}
+                      onChange={(e) => {
+                        const parsed = parseInputNumber(e.target.value);
+                        if (typeof parsed === "number") {
+                          setRiskConfig({ ...riskConfig, leverage: Math.max(1, Math.min(100, parsed)) });
+                        } else {
+                          setRiskConfig({ ...riskConfig, leverage: parsed });
+                        }
+                      }}
+                      className="w-16 bg-white border border-slate-200 rounded-lg p-1.5 text-center text-xs font-mono font-bold text-slate-800 focus:ring-1 focus:ring-indigo-400 outline-none"
+                    />
+                  </div>
+                  <p className="text-[10px] text-indigo-600/80 mt-1 font-sans leading-relaxed">
+                    Specifies position scaling on Delta Exchange India contract margin. High leverage multiplies buy/sell exposure relative to account balance, magnifying net profit potential but proportionally narrowing the liquidation safety corridor.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Section 2: Stop Loss & Take Profit */}
+            <div className="border border-slate-200/80 rounded-xl p-5 space-y-4 bg-white shadow-sm">
+              <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider font-sans border-b border-slate-100 pb-2">
+                Dynamic Stop Loss & Target Take Profit
+              </h4>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5 text-slate-600">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Stop Loss ATR Multiplier</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={riskConfig.stop_loss_atr_multiplier}
+                    onChange={(e) => setRiskConfig({ ...riskConfig, stop_loss_atr_multiplier: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Stop loss distance multiplier applied to Average True Range (14-period ATR). Dynamic SL adapts to historical 1m candle volatility, expanding stop distances during wide swings and narrowing them during tight ranges (Standard: 1.3 - 2.2).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Take Profit Reward Ratio</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={riskConfig.take_profit_ratio}
+                    onChange={(e) => setRiskConfig({ ...riskConfig, take_profit_ratio: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Target Risk-to-Reward ratio (e.g., 3.5 means the profit target is set 3.5 times further than the stop loss distance). Ratios of 3.0+ are recommended to comfortably exceed exchange commissions and preserve positive expected return.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Min Stop Loss (USD Floor)</label>
+                  <input
+                    type="number"
+                    step="5"
+                    value={riskConfig.min_stop_loss_distance_usd}
+                    onChange={(e) => {
+                      const parsed = parseInputNumber(e.target.value, true);
+                      if (typeof parsed === "number") {
+                        setRiskConfig({ ...riskConfig, min_stop_loss_distance_usd: Math.max(0, parsed) });
+                      } else {
+                        setRiskConfig({ ...riskConfig, min_stop_loss_distance_usd: parsed });
+                      }
+                    }}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Absolute minimum price distance allowed in USD for stop loss placement. Prevents excessively tight stops in BTC during consolidation, avoiding false stops by random noise before the actual breakout direction settles (Default: $80).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Min Stop Loss (Price % Floor)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={riskConfig.min_stop_loss_distance_pct}
+                    onChange={(e) => {
+                      const parsed = parseInputNumber(e.target.value, true);
+                      if (typeof parsed === "number") {
+                        setRiskConfig({ ...riskConfig, min_stop_loss_distance_pct: Math.max(0, parsed) });
+                      } else {
+                        setRiskConfig({ ...riskConfig, min_stop_loss_distance_pct: parsed });
+                      }
+                    }}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Absolute minimum stop loss percentage from the entry price. Protects trade executions from micro stop placements that fail to accommodate regular spread volatility and local exchange order routing slippage (Default: 0.12%).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Max Candle Exit Limit (5m Candles)</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="1"
+                    max="100"
+                    value={riskConfig.max_candle_exit_limit !== undefined ? riskConfig.max_candle_exit_limit : 29}
+                    onChange={(e) => {
+                      const parsed = parseInputNumber(e.target.value);
+                      if (typeof parsed === "number") {
+                        setRiskConfig({ ...riskConfig, max_candle_exit_limit: Math.max(1, Math.min(100, parsed)) });
+                      } else {
+                        setRiskConfig({ ...riskConfig, max_candle_exit_limit: parsed });
+                      }
+                    }}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Maximum trade hold limit in 5-minute candles before executing a timed exit (e.g. 29 candles = 145 minutes). Eliminates stagnant positions and preserves capital velocity.
+                  </p>
+                </div>
+
+                <div className="space-y-2 col-span-1 md:col-span-2 border-t border-slate-100 pt-4 mt-2">
+                  <label className="flex items-center gap-2.5 cursor-pointer font-sans select-none text-xs font-semibold text-slate-700 uppercase">
+                    <input
+                      type="checkbox"
+                      checked={riskConfig.static_stop_loss_enabled === true}
+                      onChange={(e) => setRiskConfig({ ...riskConfig, static_stop_loss_enabled: e.target.checked })}
+                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 w-4 h-4 cursor-pointer"
+                    />
+                    Enable Static Stop Loss Override
+                  </label>
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    When enabled, the dynamic ATR-based calculation is bypassed, and a fixed static stop loss price distance (configured below) is applied to all trades.
+                  </p>
+                </div>
+
+                {riskConfig.static_stop_loss_enabled && (
+                  <div className="space-y-1.5 col-span-1 md:col-span-2">
+                    <label className="text-xs font-mono text-slate-400 uppercase">Static Stop Loss Value (USD Distance)</label>
+                    <input
+                      type="number"
+                      step="10"
+                      value={riskConfig.static_stop_loss_value_usd}
+                      onChange={(e) => {
+                        const parsed = parseInputNumber(e.target.value, true);
+                        if (typeof parsed === "number") {
+                          setRiskConfig({ ...riskConfig, static_stop_loss_value_usd: Math.max(10, parsed) });
+                        } else {
+                          setRiskConfig({ ...riskConfig, static_stop_loss_value_usd: parsed });
+                        }
+                      }}
+                      className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                    />
+                    <p className="text-[10px] text-slate-400 leading-relaxed">
+                      Fixed USD price distance from the entry price to place the static stop loss (e.g., $150 means the stop loss will always be placed exactly $150 away from the entry price regardless of current ATR volatility).
+                    </p>
+                  </div>
+                )}
+
+                <div className="space-y-2 col-span-1 md:col-span-2 border-t border-slate-100 pt-4 mt-2">
+                  <label className="flex items-center gap-2.5 cursor-pointer font-sans select-none text-xs font-semibold text-slate-700 uppercase">
+                    <input
+                      type="checkbox"
+                      checked={riskConfig.max_atr_for_stop_loss_enabled === true}
+                      onChange={(e) => setRiskConfig({ ...riskConfig, max_atr_for_stop_loss_enabled: e.target.checked })}
+                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 w-4 h-4 cursor-pointer"
+                    />
+                    Enable Maximum ATR Stop Loss Cap
+                  </label>
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    When enabled, if the current market ATR exceeds the Maximum ATR value defined below, the capped Maximum ATR value is used to calculate the trade entry's stop loss instead of the higher market ATR. This helps prevent excessively wide stop losses during sudden high-volatility spikes, and is not used for any other trade entry signals or strategy filters.
+                  </p>
+                </div>
+
+                {riskConfig.max_atr_for_stop_loss_enabled && (
+                  <div className="space-y-1.5 col-span-1 md:col-span-2">
+                    <label className="text-xs font-mono text-slate-400 uppercase">Maximum ATR Value Cap</label>
+                    <input
+                      type="number"
+                      step="5"
+                      value={riskConfig.max_atr_for_stop_loss_value}
+                      onChange={(e) => {
+                        const parsed = parseInputNumber(e.target.value, true);
+                        if (typeof parsed === "number") {
+                          setRiskConfig({ ...riskConfig, max_atr_for_stop_loss_value: Math.max(1, parsed) });
+                        } else {
+                          setRiskConfig({ ...riskConfig, max_atr_for_stop_loss_value: parsed });
+                        }
+                      }}
+                      className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                    />
+                    <p className="text-[10px] text-slate-400 leading-relaxed">
+                      The maximum capped ATR value used for multiplying by the stop loss ATR multiplier on trade entry.
+                    </p>
+                  </div>
+                )}
+
+                <div className="space-y-2 col-span-1 md:col-span-2 border-t border-slate-100 pt-4 mt-2">
+                  <label className="flex items-center gap-2.5 cursor-pointer font-sans select-none text-xs font-semibold text-slate-700 uppercase">
+                    <input
+                      type="checkbox"
+                      checked={riskConfig.min_atr_for_trading_enabled !== false}
+                      onChange={(e) => setRiskConfig({ ...riskConfig, min_atr_for_trading_enabled: e.target.checked })}
+                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 w-4 h-4 cursor-pointer"
+                    />
+                    Enable Minimum ATR Volatility Floor (Skip Low ATR)
+                  </label>
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    When enabled, the system enforces a strict absolute floor threshold on the 14-period Average True Range (ATR). If the current ATR falls below this value (e.g., during dead-liquidity or ultra-low volume periods), all trade entry signals are hard-blocked to avoid sideways chop losses.
+                  </p>
+                </div>
+
+                {riskConfig.min_atr_for_trading_enabled !== false && (
+                  <div className="space-y-1.5 col-span-1 md:col-span-2">
+                    <label className="text-xs font-mono text-slate-400 uppercase">Minimum ATR Threshold Floor</label>
+                    <input
+                      type="number"
+                      step="1"
+                      value={riskConfig.min_atr_for_trading_value !== undefined ? riskConfig.min_atr_for_trading_value : 12}
+                      onChange={(e) => {
+                        const parsed = parseInputNumber(e.target.value, true);
+                        if (typeof parsed === "number") {
+                          setRiskConfig({ ...riskConfig, min_atr_for_trading_value: Math.max(0, parsed) });
+                        } else {
+                          setRiskConfig({ ...riskConfig, min_atr_for_trading_value: parsed });
+                        }
+                      }}
+                      className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                    />
+                    <p className="text-[10px] text-slate-400 leading-relaxed">
+                      The absolute minimum 14-period Average True Range value required to authorize trading. Set to 11 or 12 to filter out dead consolidation ranges (Standard: 11 - 15).
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Section 3: Trailing Stop Loss */}
+            <div className="border border-slate-200/80 rounded-xl p-5 space-y-4 bg-white shadow-sm">
+              <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider font-sans border-b border-slate-100 pb-2">
+                Dynamic Trailing Stop Loss
+              </h4>
+              <div className="space-y-4">
+                <div className="space-y-2">
+                  <label className="flex items-center gap-2.5 cursor-pointer font-sans select-none">
+                    <input
+                      type="checkbox"
+                      checked={riskConfig.trailing_stop_loss_enabled === true}
+                      onChange={(e) => setRiskConfig({ ...riskConfig, trailing_stop_loss_enabled: e.target.checked })}
+                      className="rounded border-slate-300 bg-white text-indigo-600 focus:ring-indigo-400 h-4 w-4 cursor-pointer"
+                    />
+                    <span className="text-xs font-semibold text-indigo-700 font-bold">Activate Dynamic Trailing Stop Loss</span>
+                  </label>
+                  <p className="text-[10px] text-slate-500 leading-relaxed pl-6.5">
+                    When active, the stop loss price is dynamically moved in the profitable direction as the market price climbs. Once the price reverses, the position is immediately closed at the trailing stop, securing maximum trend payout.
+                  </p>
+                </div>
+
+                {riskConfig.trailing_stop_loss_enabled && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pl-6.5">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-mono text-slate-400 uppercase">Trailing SL Distance (ATR Multiplier)</label>
+                      <input
+                        type="number"
+                        step="0.1"
+                        value={riskConfig.trailing_stop_loss_distance_atr}
+                        onChange={(e) => setRiskConfig({ ...riskConfig, trailing_stop_loss_distance_atr: parseInputNumber(e.target.value, true) })}
+                        className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                      />
+                      <p className="text-[9px] text-slate-400 leading-relaxed text-slate-500">
+                        Distance to trail behind the peak/valley, computed as ATR(14) * multiplier. Narrower trailing secures near-term gains faster; wider trailing captures longer trends (Standard: 1.2 - 2.0).
+                      </p>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-mono text-slate-400 uppercase">Trailing Activation (Risk Multiple)</label>
+                      <input
+                        type="number"
+                        step="0.1"
+                        value={riskConfig.trailing_stop_loss_activation_ratio}
+                        onChange={(e) => setRiskConfig({ ...riskConfig, trailing_stop_loss_activation_ratio: parseInputNumber(e.target.value, true) })}
+                        className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                      />
+                      <p className="text-[9px] text-slate-400 leading-relaxed text-slate-500">
+                        The multiple of the initial stop loss distance (risk) required in profit before trailing is armed (e.g., 1.2x means a 1:1.2 R:R profit level). Keeps stop loss wide early so the trade can breathe!
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Section 4: Overextension & Level Anchors Filters (VWAP/EMA) */}
+            <div className="border border-slate-200/80 rounded-xl p-5 space-y-4 bg-white shadow-sm">
+              <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider font-sans border-b border-slate-100 pb-2">
+                Regime-Aware Overextension & Level Anchors (VWAP/EMA)
+              </h4>
+              <p className="text-[10px] text-slate-500 leading-relaxed">
+                Prevents buying the exact top or shorting the exact bottom by dynamically setting overextension thresholds. In <strong>trending markets</strong>, thresholds are widened to capture major breakouts. In <strong>ranging/mean-reverting markets</strong>, thresholds are tightened to filter out fake breakdowns at range support/resistance.
+              </p>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5 text-slate-600 pt-1">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">EMA Overextension (Trending Regime)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={riskConfig.overextension_ema_trending_threshold !== undefined ? riskConfig.overextension_ema_trending_threshold : 2.2}
+                    onChange={(e) => setRiskConfig({ ...riskConfig, overextension_ema_trending_threshold: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Maximum allowed ATR deviation from the 100 EMA in trending regimes before being flagged as overextended (Default: 2.2).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">EMA Overextension (Ranging Regime)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={riskConfig.overextension_ema_ranging_threshold !== undefined ? riskConfig.overextension_ema_ranging_threshold : 1.2}
+                    onChange={(e) => setRiskConfig({ ...riskConfig, overextension_ema_ranging_threshold: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Maximum allowed ATR deviation from the 100 EMA in range-bound/low-volatility regimes (Default: 1.2 - stricter to block bad trades at range boundaries).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">VWAP Band Multiplier (Trending Regime)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={riskConfig.overextension_vwap_trending_multiplier !== undefined ? riskConfig.overextension_vwap_trending_multiplier : 1.5}
+                    onChange={(e) => setRiskConfig({ ...riskConfig, overextension_vwap_trending_multiplier: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Multiplier for VWAP standard deviation standard bands in strong trends (Default: 1.5).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">VWAP Band Multiplier (Ranging Regime)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={riskConfig.overextension_vwap_ranging_multiplier !== undefined ? riskConfig.overextension_vwap_ranging_multiplier : 1.0}
+                    onChange={(e) => setRiskConfig({ ...riskConfig, overextension_vwap_ranging_multiplier: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Multiplier for VWAP standard deviation bands in range-bound environments. Set to 1.0 to block trades near outer range boundaries (Default: 1.0).
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Section 5: Delta Fees & Indian GST */}
+            <div className="border border-slate-200/80 rounded-xl p-5 space-y-4 bg-white shadow-sm">
+              <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider font-sans border-b border-slate-100 pb-2">
+                Delta Exchange India Fee Settings
+              </h4>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-slate-600">
+                <div className="space-y-2">
+                  <label className="flex items-center gap-2.5 cursor-pointer font-sans select-none">
+                    <input
+                      type="checkbox"
+                      checked={riskConfig.simulate_paper_fees !== false}
+                      onChange={(e) => setRiskConfig({ ...riskConfig, simulate_paper_fees: e.target.checked })}
+                      className="rounded border-slate-300 bg-white text-indigo-600 focus:ring-indigo-400 h-4 w-4 cursor-pointer"
+                    />
+                    <span className="text-xs font-semibold text-slate-700">Simulate Trading Fees</span>
+                  </label>
+                  <p className="text-[10px] text-slate-500 leading-relaxed pl-6.5">
+                    Replicates realistic brokerage commissions on entry and exit during paper trading mode. Ensures performance metrics match real account trading net results.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-500 uppercase">Default Order Execution</label>
+                  <select
+                    value={riskConfig.default_order_execution || "TAKER"}
+                    onChange={(e) => setRiskConfig({ ...riskConfig, default_order_execution: e.target.value as "MAKER" | "TAKER" })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  >
+                    <option value="TAKER">Taker (0.05% Commission)</option>
+                    <option value="MAKER">Maker (0.02% Commission)</option>
+                  </select>
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Maker orders (passive limits) earn rebates or pay lower fees (0.02%); Taker orders (aggressive market/immediate fills) pay higher fees (0.05%) but guarantee instant execution.
+                  </p>
+                </div>
+
+                <div className="space-y-2">
+                  <label className="flex items-center gap-2.5 cursor-pointer font-sans select-none">
+                    <input
+                      type="checkbox"
+                      checked={riskConfig.delta_india_gst_enabled !== false}
+                      onChange={(e) => setRiskConfig({ ...riskConfig, delta_india_gst_enabled: e.target.checked })}
+                      className="rounded border-slate-300 bg-white text-indigo-600 focus:ring-indigo-400 h-4 w-4 cursor-pointer"
+                    />
+                    <span className="text-xs font-semibold text-slate-700">Apply 18% Mandatory GST</span>
+                  </label>
+                  <p className="text-[10px] text-slate-500 leading-relaxed pl-6.5">
+                    Delta Exchange India enforces standard statutory 18% GST taxation specifically on top of all generated brokerage commissions. Recommended to keep active for perfect accounting matching.
+                  </p>
+                </div>
+
+                <div className="space-y-2">
+                  <label className="flex items-center gap-2.5 cursor-pointer font-sans select-none">
+                    <input
+                      type="checkbox"
+                      checked={riskConfig.delta_scalper_offer_enabled !== false}
+                      onChange={(e) => setRiskConfig({ ...riskConfig, delta_scalper_offer_enabled: e.target.checked })}
+                      className="rounded border-slate-300 bg-white text-indigo-600 focus:ring-indigo-400 h-4 w-4 cursor-pointer"
+                    />
+                    <span className="text-xs font-semibold text-emerald-700 font-bold">Activate Scalper Offer (FREE CloseLeg)</span>
+                  </label>
+                  <p className="text-[10px] text-slate-500 leading-relaxed pl-6.5">
+                    Simulates Delta Exchange India's special promotion: exit trading fees are completely waived (Free CloseLeg) on any BTC/ETH futures positions opened and closed within a tight 30-minute window.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Section 5: Cooldown Locks & Consecutive Losses */}
+            <div className="border border-slate-200/80 rounded-xl p-5 space-y-4 bg-white shadow-sm">
+              <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider font-sans border-b border-slate-100 pb-2">
+                Trading Cooldown & Loss Streaks Lockout
+              </h4>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5 text-slate-600">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">General System Cooldown (Minutes)</label>
+                  <input
+                    type="number"
+                    value={generalConfig.cooldown_minutes}
+                    onChange={(e) => setGeneralConfig({ ...generalConfig, cooldown_minutes: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Mandatory minimum rest duration in minutes applied immediately after closing a position. Restricts the system from executing subsequent trade entries too quickly, mitigating emotional re-entry.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Regime Transition Cooldown (Minutes)</label>
+                  <input
+                    type="number"
+                    value={generalConfig.regime_change_cooldown_minutes !== undefined ? generalConfig.regime_change_cooldown_minutes : 15}
+                    onChange={(e) => setGeneralConfig({ ...generalConfig, regime_change_cooldown_minutes: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Waiting period in minutes enforced immediately after the Regime Filter detects a market regime transition. Pauses new trade entries to prevent entering bad trades during volatile regime shifts.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Max Consecutive Losses</label>
+                  <input
+                    type="number"
+                    value={riskConfig.max_consecutive_losses}
+                    onChange={(e) => setRiskConfig({ ...riskConfig, max_consecutive_losses: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    The maximum number of consecutive losses allowed in a streak before triggering a hard temporary lockout on all subsequent automated scans.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Loss Cooldown (Minutes)</label>
+                  <input
+                    type="number"
+                    value={riskConfig.consecutive_losses_cooldown_minutes}
+                    onChange={(e) => setRiskConfig({ ...riskConfig, consecutive_losses_cooldown_minutes: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    The total ban duration (in minutes) during which the system is prohibited from taking any new trades once the consecutive loss streak limit has been breached.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Section 6: Drawdown Circuit Breakers */}
+            <div className="border border-slate-200/80 rounded-xl p-5 space-y-4 bg-white shadow-sm">
+              <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider font-sans border-b border-slate-100 pb-2">
+                Account Drawdown Circuit Breakers
+              </h4>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5 text-slate-600">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Daily Drawdown Circuit Breaker (%)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={riskConfig.daily_loss_limit_pct}
+                    onChange={(e) => setRiskConfig({ ...riskConfig, daily_loss_limit_pct: parseFloat(e.target.value) || 2.0 })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Account daily loss ceiling. When hit, all automated trading is suspended until the next calendar day UTC 00:00. This guarantees a single bad day won't destroy account equity (Strict Recommendation: 2.0%).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Weekly Drawdown Circuit Breaker (%)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={riskConfig.weekly_loss_limit_pct !== undefined ? riskConfig.weekly_loss_limit_pct : 5.0}
+                    onChange={(e) => setRiskConfig({ ...riskConfig, weekly_loss_limit_pct: parseFloat(e.target.value) || 5.0 })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Account weekly loss limit. Trading halts immediately once cumulative net weekly loss reaches this percentage, only re-enabling on the next weekly cycle start.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Intra-Trade Drawdown Limit (%)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={riskConfig.intra_trade_drawdown_limit_pct !== undefined ? riskConfig.intra_trade_drawdown_limit_pct : 1.5}
+                    onChange={(e) => setRiskConfig({ ...riskConfig, intra_trade_drawdown_limit_pct: parseFloat(e.target.value) || 1.5 })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Peak permissible unrealized loss percentage allowed within a single active open position. Breaching this instantly triggers a panic emergency market-close order to prevent catastrophic liquidation.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Commit Button */}
+            <div className="border-t border-slate-200 pt-5 flex justify-end">
+              <button
+                onClick={handleSaveRiskAndGeneral}
+                className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-sans font-semibold px-5 py-2.5 rounded-lg transition-colors duration-150 cursor-pointer shadow-sm"
+              >
+                COMMIT RISK PARAMETERS
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ================= ML AI THRESHOLDS TAB ================= */}
+        {activeTab === "ml" && (
+          <div className="space-y-6">
+            <div>
+              <h3 className="font-sans font-bold text-sm text-slate-800">CatBoost Classifier Probability Parameters</h3>
+              <p className="text-xs text-slate-400 font-sans mt-1">Configure walk-forward decision model thresholds and automated retraining triggers.</p>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5 text-slate-600">
+              <div className="space-y-1.5">
+                <label className="text-xs font-mono text-slate-400 uppercase">Entry Threshold (LONG)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.5"
+                  max="0.99"
+                  value={mlConfig.entry_threshold_long}
+                  onChange={(e) => setMlConfig({ ...mlConfig, entry_threshold_long: parseInputNumber(e.target.value, true) })}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                />
+                <p className="text-[10px] text-slate-400">Minimum P(LONG) probability to allow buy order entry (Recommended: 0.80)</p>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-mono text-slate-400 uppercase">Entry Threshold (SHORT)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  max="0.5"
+                  value={mlConfig.entry_threshold_short}
+                  onChange={(e) => setMlConfig({ ...mlConfig, entry_threshold_short: parseInputNumber(e.target.value, true) })}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                />
+                <p className="text-[10px] text-slate-400">Maximum P(LONG) threshold to allow short sell entry (Recommended: 0.20)</p>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-mono text-slate-400 uppercase">Active Classifier Model Version</label>
+                <input
+                  type="text"
+                  value={mlConfig.model_version !== undefined ? mlConfig.model_version : "v2.4.1"}
+                  onChange={(e) => setMlConfig({ ...mlConfig, model_version: e.target.value || "v2.4.1" })}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                />
+                <p className="text-[10px] text-slate-400">Model registry tag identifier (e.g. v2.4.1, production-catboost)</p>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-mono text-slate-400 uppercase">Walk-Forward Training Window (Months)</label>
+                <input
+                  type="number"
+                  step="1"
+                  min="1"
+                  max="36"
+                  value={mlConfig.training_window_months}
+                  onChange={(e) => setMlConfig({ ...mlConfig, training_window_months: parseInputNumber(e.target.value) })}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                />
+                <p className="text-[10px] text-slate-400">Historical dataset length used during walk-forward retraining (Recommended: 6 months)</p>
+              </div>
+            </div>
+
+            <div className="bg-slate-50/50 p-4 border border-slate-200 rounded-xl space-y-3">
+              <h4 className="text-xs font-sans font-bold text-indigo-700 uppercase">Retraining Schedules</h4>
+              <div className="space-y-2.5 text-xs text-slate-600">
+                <label className="flex items-center gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={mlConfig.auto_retrain_weekly}
+                    onChange={(e) => setMlConfig({ ...mlConfig, auto_retrain_weekly: e.target.checked })}
+                    className="rounded border-slate-300 bg-white text-indigo-600 focus:ring-indigo-400"
+                  />
+                  <span>Perform Automatic Walk-Forward Retraining Weekly (Sunday 00:00 UTC)</span>
+                </label>
+
+                <label className="flex items-center gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={mlConfig.retrain_on_perf_drop}
+                    onChange={(e) => setMlConfig({ ...mlConfig, retrain_on_perf_drop: e.target.checked })}
+                    className="rounded border-slate-300 bg-white text-indigo-600 focus:ring-indigo-400"
+                  />
+                  <span>Retrain on Strategy Performance Drop ({">"}10% win-rate variance)</span>
+                </label>
+
+
+              </div>
+            </div>
+
+            {retrainMsg && (
+              <div className="text-[11px] font-mono text-indigo-600 bg-indigo-50 border border-indigo-100 p-2.5 rounded-lg animate-pulse">
+                {retrainMsg}
+              </div>
+            )}
+
+            <div className="border-t border-slate-200 pt-5 flex justify-between items-center">
+              <button
+                type="button"
+                onClick={handleRetrainModel}
+                disabled={isRetraining}
+                className={`text-xs font-sans font-semibold px-5 py-2.5 rounded-lg transition-colors duration-150 cursor-pointer shadow-sm border ${
+                  isRetraining
+                    ? "bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed animate-pulse"
+                    : "bg-white border-purple-200 hover:bg-purple-50 text-purple-700 hover:border-purple-300"
+                }`}
+              >
+                {isRetraining ? "RETRAINING IN PROGRESS..." : "⚡ RETRAIN CATBOOST NOW"}
+              </button>
+
+              <button
+                onClick={() => handleSaveCategory("ml_settings", mlConfig)}
+                className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-sans font-semibold px-5 py-2.5 rounded-lg transition-colors duration-150 cursor-pointer shadow-sm"
+              >
+                COMMIT ML PARAMETERS
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ================= SENTIMENT ENGINE TAB ================= */}
+        {activeTab === "sentiment" && (
+          <div className="space-y-6">
+            <div>
+              <h3 className="font-sans font-bold text-sm text-slate-800">Sentiment RSS & News Protection Lock</h3>
+              <p className="text-xs text-slate-400 font-sans mt-1">Configure headlines keyword matching thresholds and individual feed scoring ratios.</p>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5 text-slate-600">
+              <div className="space-y-1.5">
+                <label className="text-xs font-mono text-slate-400 uppercase">LONG Sentiment Minimum</label>
+                <input
+                  type="number"
+                  step="0.05"
+                  value={sentimentConfig.entry_threshold_long}
+                  onChange={(e) => setSentimentConfig({ ...sentimentConfig, entry_threshold_long: parseInputNumber(e.target.value, true) })}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                />
+                <p className="text-[10px] text-slate-400">Weighted average threshold needed to buy (Default: +0.25)</p>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-mono text-slate-400 uppercase">SHORT Sentiment Maximum</label>
+                <input
+                  type="number"
+                  step="0.05"
+                  value={sentimentConfig.entry_threshold_short}
+                  onChange={(e) => setSentimentConfig({ ...sentimentConfig, entry_threshold_short: parseInputNumber(e.target.value, true) })}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                />
+                <p className="text-[10px] text-slate-400">Weighted average threshold needed to short sell (Default: -0.25)</p>
+              </div>
+            </div>
+
+            {/* Safeguards and Lockdown Window */}
+            <div className="bg-slate-50/50 p-4 border border-slate-200 rounded-xl space-y-4">
+              <h4 className="text-xs font-sans font-bold text-indigo-700 uppercase">Sentiment Momentum & Safeguards</h4>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs text-slate-600">
+                <label className="flex items-center gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={sentimentConfig.require_momentum_long !== undefined ? sentimentConfig.require_momentum_long : true}
+                    onChange={(e) => setSentimentConfig({ ...sentimentConfig, require_momentum_long: e.target.checked })}
+                    className="rounded border-slate-300 bg-white text-indigo-600 focus:ring-indigo-400"
+                  />
+                  <span>Require positive sentiment momentum for LONG trade entry</span>
+                </label>
+
+                <label className="flex items-center gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={sentimentConfig.require_momentum_short !== undefined ? sentimentConfig.require_momentum_short : true}
+                    onChange={(e) => setSentimentConfig({ ...sentimentConfig, require_momentum_short: e.target.checked })}
+                    className="rounded border-slate-300 bg-white text-indigo-600 focus:ring-indigo-400"
+                  />
+                  <span>Require negative sentiment momentum for SHORT trade entry</span>
+                </label>
+
+                <label className="flex items-center gap-2.5 cursor-pointer md:col-span-2">
+                  <input
+                    type="checkbox"
+                    checked={sentimentConfig.block_on_critical_keywords !== undefined ? sentimentConfig.block_on_critical_keywords : true}
+                    onChange={(e) => setSentimentConfig({ ...sentimentConfig, block_on_critical_keywords: e.target.checked })}
+                    className="rounded border-slate-300 bg-white text-indigo-600 focus:ring-indigo-400"
+                  />
+                  <span>Actively block trade entries when a critical keyword is matched in RSS headlines</span>
+                </label>
+              </div>
+
+              <div className="space-y-1.5 pt-2">
+                <label className="text-xs font-mono text-slate-400 uppercase">News Protection Lockout Duration (Minutes)</label>
+                <input
+                  type="number"
+                  step="1"
+                  min="1"
+                  value={sentimentConfig.protection_window_minutes}
+                  onChange={(e) => setSentimentConfig({ ...sentimentConfig, protection_window_minutes: parseInputNumber(e.target.value) })}
+                  className="w-full bg-white border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 outline-none font-mono"
+                />
+                <p className="text-[10px] text-slate-400">Lock duration (minutes) for bypassing trade entries after critical keyword match.</p>
+              </div>
+            </div>
+
+            {/* Individual News Source Weights and Refresh Intervals */}
+            <div className="bg-slate-50/50 p-4 border border-slate-200 rounded-xl space-y-4">
+              <div>
+                <h4 className="text-xs font-sans font-bold text-indigo-700 uppercase">RSS Feed Configuration (Weights & Refresh Intervals)</h4>
+                <p className="text-[10px] text-slate-400 mt-1">Configure individual weights (%) contributing to sentiment index and RSS feed fetch intervals (mins).</p>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {Object.keys(sentimentConfig.weights || {}).map((source) => {
+                  const src = source as NewsSource;
+                  return (
+                    <div key={src} className="bg-white border border-slate-200/80 rounded-xl p-3 space-y-3 shadow-sm">
+                      <div className="flex justify-between items-center border-b border-slate-100 pb-1.5">
+                        <span className="text-xs font-bold text-slate-700 font-sans tracking-tight">{src}</span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="space-y-1">
+                          <label className="text-[9px] font-mono text-slate-400 uppercase">Weight (%)</label>
+                          <input
+                            type="number"
+                            min="0"
+                            max="100"
+                            value={sentimentConfig.weights[src]}
+                            onChange={(e) => {
+                              const updatedWeights = { ...sentimentConfig.weights, [src]: parseInputNumber(e.target.value) };
+                              setSentimentConfig({ ...sentimentConfig, weights: updatedWeights });
+                            }}
+                            className="w-full bg-slate-50 border border-slate-200 rounded-md p-1.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 outline-none font-mono"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[9px] font-mono text-slate-400 uppercase">Refresh (Min)</label>
+                          <input
+                            type="number"
+                            min="1"
+                            max="1440"
+                            value={sentimentConfig.refresh_rates_min && sentimentConfig.refresh_rates_min[src]}
+                            onChange={(e) => {
+                              const updatedIntervals = { ...sentimentConfig.refresh_rates_min, [src]: parseInputNumber(e.target.value) };
+                              setSentimentConfig({ ...sentimentConfig, refresh_rates_min: updatedIntervals });
+                            }}
+                            className="w-full bg-slate-50 border border-slate-200 rounded-md p-1.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 outline-none font-mono"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Keyword block list */}
+            <div className="bg-slate-50/50 p-4 border border-slate-200 rounded-xl space-y-3">
+              <h4 className="text-xs font-sans font-bold text-indigo-700 uppercase">Shield Protection: Critical Keywords</h4>
+              <p className="text-[10px] text-slate-400 leading-relaxed font-sans">
+                RSS news headings containing any keyword below will trigger an immediate entry block and lock trading parameters to mitigate news event slippages.
+              </p>
+
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  placeholder="Enter keyword (e.g. SEC, CPI, FED)..."
+                  value={keywordInput}
+                  onChange={(e) => setKeywordInput(e.target.value)}
+                  className="flex-1 bg-white border border-slate-200 rounded-lg p-2 text-xs text-slate-800 outline-none"
+                />
+                <button
+                  onClick={handleAddKeyword}
+                  className="bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-xs text-white rounded-lg font-sans cursor-pointer shadow-sm font-semibold"
+                >
+                  Add
+                </button>
+              </div>
+
+              <div className="flex flex-wrap gap-2 pt-2">
+                {sentimentConfig.critical_keywords.map((kw) => (
+                  <span
+                    key={kw}
+                    className="flex items-center gap-1.5 px-2.5 py-1 bg-slate-100 border border-slate-200 rounded-lg text-xs font-sans text-slate-700"
+                  >
+                    {kw}
+                    <button
+                      onClick={() => handleRemoveKeyword(kw)}
+                      className="text-slate-400 hover:text-rose-500 font-bold transition-colors cursor-pointer"
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <div className="border-t border-slate-200 pt-5 flex justify-end">
+              <button
+                onClick={() => handleSaveCategory("sentiment_settings", sentimentConfig)}
+                className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-sans font-semibold px-5 py-2.5 rounded-lg transition-colors duration-150 cursor-pointer shadow-sm"
+              >
+                COMMIT SENTIMENT PARAMETERS
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ================= STRATEGY PROFILE TAB ================= */}
+        {activeTab === "profiles" && (
+          <div className="space-y-6">
+            <div>
+              <h3 className="font-sans font-bold text-sm text-slate-800">Active Profile Management</h3>
+              <p className="text-xs text-slate-400 font-sans mt-1">Export, snapshot, and hot-reload active parameter configurations.</p>
+            </div>
+
+            <div className="bg-slate-50/50 p-4 border border-slate-200 rounded-xl space-y-4">
+              <h4 className="text-xs font-sans font-bold text-indigo-700 uppercase">Save Active Parameters</h4>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  placeholder="Profile Name (e.g. Extreme Volatility Grid)..."
+                  value={newProfileName}
+                  onChange={(e) => setNewProfileName(e.target.value)}
+                  className="flex-1 bg-white border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 outline-none"
+                />
+                <button
+                  onClick={handleSaveProfile}
+                  className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-sans font-semibold px-5 py-2.5 rounded-lg cursor-pointer flex items-center gap-2 shadow-sm"
+                >
+                  <Save className="w-4 h-4" /> Export
+                </button>
+              </div>
+            </div>
+
+            {/* File-based import and export panel */}
+            <div className="bg-slate-50/50 p-4 border border-slate-200 rounded-xl space-y-4">
+              <h4 className="text-xs font-sans font-bold text-indigo-700 uppercase">File-Based Profile Portability</h4>
+              <p className="text-[10px] text-slate-400 leading-relaxed font-sans">
+                Export your current active configuration to a `.json` file, or import an offline profile file directly.
+              </p>
+              <div className="flex flex-col sm:flex-row gap-3">
+                <button
+                  onClick={handleExportActiveToFile}
+                  className="bg-white hover:bg-slate-50 text-slate-700 text-xs font-sans font-semibold px-4 py-2.5 rounded-lg cursor-pointer flex items-center justify-center gap-2 border border-slate-200 shadow-sm transition-colors"
+                >
+                  <Download className="w-4 h-4 text-slate-500" /> Export Active to JSON File
+                </button>
+                <div className="relative flex-1">
+                  <input
+                    type="file"
+                    accept=".json"
+                    onChange={handleImportProfile}
+                    className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
+                    id="profile-import-file-input"
+                  />
+                  <button
+                    className="w-full bg-white hover:bg-indigo-50/50 text-indigo-600 text-xs font-sans font-semibold px-4 py-2.5 rounded-lg cursor-pointer flex items-center justify-center gap-2 border border-indigo-100 shadow-sm transition-colors"
+                  >
+                    <Upload className="w-4 h-4 text-indigo-500" /> Import Profile from File
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              <h4 className="text-xs font-sans font-bold text-slate-400 uppercase">Stored Configs</h4>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {Object.keys(profiles).map((name) => (
+                  <div
+                    key={name}
+                    className="bg-slate-50/50 border border-slate-200 rounded-xl p-4 flex justify-between items-center"
+                  >
+                    <div>
+                      <p className="text-sm font-sans font-bold text-slate-800">{name}</p>
+                      <p className="text-[10px] font-mono text-slate-400 mt-1 uppercase">Ready to compile</p>
+                    </div>
+                    <div className="flex gap-2">
+                      <button
+                        onClick={() => handleLoadProfile(name)}
+                        className="p-2 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-600 rounded-lg cursor-pointer"
+                        title="Load Strategy Profile"
+                      >
+                        <FolderOpen className="w-4 h-4" />
+                      </button>
+                      <button
+                        onClick={() => handleExportStoredToFile(name)}
+                        className="p-2 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-600 rounded-lg cursor-pointer"
+                        title="Export Profile to File"
+                      >
+                        <Download className="w-4 h-4" />
+                      </button>
+                      <button
+                        onClick={() => handleDeleteProfile(name)}
+                        className="p-2 bg-slate-100 border border-slate-200 hover:bg-rose-50 hover:text-rose-600 rounded-lg text-slate-400 cursor-pointer"
+                        title="Delete Profile"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                {Object.keys(profiles).length === 0 && (
+                  <p className="text-slate-400 font-mono text-center text-xs italic py-10 col-span-2">No stored profiles found...</p>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ================= MARKET STRUCTURE SETUP TAB ================= */}
+        {activeTab === "market_structure" && (
+          <div className="space-y-6">
+            <div>
+              <h3 className="font-sans font-bold text-sm text-slate-800">Market Structure Setup</h3>
+              <p className="text-xs text-slate-400 font-sans mt-1">
+                Configure breakout confirmation metrics, immediate entry triggers, order flow softener bypass levels, and dynamic long-term EMA filters.
+              </p>
+            </div>
+
+            {/* Section 1: Breakout & Body Confirmations */}
+            <div className="border border-slate-200/80 rounded-xl p-5 space-y-4 bg-white shadow-sm">
+              <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider font-sans border-b border-slate-100 pb-2">
+                Level Breakthrough & Body Confirmations
+              </h4>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Min Breakout Body Ratio</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    max="1.0"
+                    value={msConfig.min_breakout_body_ratio}
+                    onChange={(e) => setMsConfig({ ...msConfig, min_breakout_body_ratio: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    The minimum percentage of the breakout candle's total range (high to low) that must be comprised of the solid body (open to close). Values below this threshold suggest weak breakout volume/sweep wicks (Standard: 0.22).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Weak Trend ADX Limit</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="5"
+                    max="50"
+                    value={msConfig.weak_trend_adx_threshold}
+                    onChange={(e) => setMsConfig({ ...msConfig, weak_trend_adx_threshold: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Under moderate or weak momentum (ADX below this value), fast structures require secondary confirmation, such as price being strictly aligned with the long-term EMA 100 or 200 (Standard: 25).
+                  </p>
+                </div>
+
+                <div className="space-y-2 flex flex-col justify-end pb-1">
+                  <label className="flex items-center gap-2.5 cursor-pointer font-sans select-none">
+                    <input
+                      type="checkbox"
+                      checked={msConfig.allow_immediate_breakout}
+                      onChange={(e) => setMsConfig({ ...msConfig, allow_immediate_breakout: e.target.checked })}
+                      className="rounded border-slate-300 bg-white text-indigo-600 focus:ring-indigo-400 h-4 w-4 cursor-pointer"
+                    />
+                    <span className="text-xs font-semibold text-slate-700">Allow Immediate Breakout Entry</span>
+                  </label>
+                  <p className="text-[10px] text-slate-400 leading-relaxed pl-6.5">
+                    Permits the scalper engine to immediately chase breakouts on the very first candle break of Higher Highs or Lower Lows, provided strong high-frequency momentum or buy/sell pressure is actively confirmed.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Section 2: High Frequency Momentum & Order Flow Settings */}
+            <div className="border border-slate-200/80 rounded-xl p-5 space-y-4 bg-white shadow-sm">
+              <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider font-sans border-b border-slate-100 pb-2">
+                High-Frequency Momentum & Order Flow Settings
+              </h4>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">HF Momentum ADX Threshold</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="10"
+                    max="60"
+                    value={msConfig.hf_momentum_adx_threshold}
+                    onChange={(e) => setMsConfig({ ...msConfig, hf_momentum_adx_threshold: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    The ADX threshold representing extreme velocity. If ADX is higher than this value, the system considers the trend parabolic and bypasses standard pullback confirmations to lock entries immediately (Standard: 30).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Pullback Zone ATR Limit Floor</label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min="0.1"
+                    max="2.5"
+                    value={msConfig.pullback_multiplier_limit}
+                    onChange={(e) => setMsConfig({ ...msConfig, pullback_multiplier_limit: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    The minimum allowed ATR-based pullback distance coefficient. Keeps the pullback entry zones sufficiently wide to filter out normal tick noise (Standard: 0.6).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">EMA Retrace Zone ATR Limit Floor</label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min="0.1"
+                    max="2.0"
+                    value={msConfig.ema_retrace_multiplier_limit}
+                    onChange={(e) => setMsConfig({ ...msConfig, ema_retrace_multiplier_limit: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    The minimum ATR-based retrace coefficient allowed for EMA pushback support/resistance confirmations (Standard: 0.4).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Taker Buy Ratio Limit (Long)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.3"
+                    max="0.8"
+                    value={msConfig.hf_orderflow_taker_buy_ratio_long}
+                    onChange={(e) => setMsConfig({ ...msConfig, hf_orderflow_taker_buy_ratio_long: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Orderflow taker buy volume percentage above which extreme buying pressure triggers immediate breakout entry bypasses (Standard: 0.58).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Order Book Imbalance Bid Skew (Long)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.1"
+                    max="0.9"
+                    value={msConfig.hf_orderflow_imbalance_ratio_long}
+                    onChange={(e) => setMsConfig({ ...msConfig, hf_orderflow_imbalance_ratio_long: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Order book depth bid skew percentage required to justify immediate bullish momentum chase (Standard: 0.30).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Taker Buy Ratio Limit (Short)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.2"
+                    max="0.7"
+                    value={msConfig.hf_orderflow_taker_buy_ratio_short}
+                    onChange={(e) => setMsConfig({ ...msConfig, hf_orderflow_taker_buy_ratio_short: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Orderflow taker buy volume percentage below which extreme selling pressure triggers immediate breakdown entry bypasses (Standard: 0.42).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Order Book Imbalance Ask Skew (Short)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="-0.9"
+                    max="-0.1"
+                    value={msConfig.hf_orderflow_imbalance_ratio_short}
+                    onChange={(e) => setMsConfig({ ...msConfig, hf_orderflow_imbalance_ratio_short: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Order book depth ask skew percentage (negative value) required to justify immediate bearish momentum chase (Standard: -0.30).
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Section 3: EMA 200 Proximity & Protection Settings */}
+            <div className="border border-slate-200/80 rounded-xl p-5 space-y-4 bg-white shadow-sm">
+              <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider font-sans border-b border-slate-100 pb-2">
+                EMA 200 Proximity Protection & Barrier Bypasses
+              </h4>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">EMA 200 Proximity Divisor</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="1.0"
+                    max="10.0"
+                    value={msConfig.ema200_proximity_divisor}
+                    onChange={(e) => setMsConfig({ ...msConfig, ema200_proximity_divisor: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    In high-frequency scalping conditions (when ADX is moderate but not yet bypassing EMA 200), we compress the proximity protection barrier width by dividing it by this coefficient to allow closer entries (Standard: 3.0).
+                  </p>
+                </div>
+
+                <div className="space-y-2 flex flex-col justify-end pb-1 col-span-1">
+                  <label className="flex items-center gap-2.5 cursor-pointer font-sans select-none">
+                    <input
+                      type="checkbox"
+                      checked={msConfig.bypass_ema200_on_momentum}
+                      onChange={(e) => setMsConfig({ ...msConfig, bypass_ema200_on_momentum: e.target.checked })}
+                      className="rounded border-slate-300 bg-white text-indigo-600 focus:ring-indigo-400 h-4 w-4 cursor-pointer"
+                    />
+                    <span className="text-xs font-semibold text-slate-700">Bypass EMA 200 Barrier on High ADX</span>
+                  </label>
+                  <p className="text-[10px] text-slate-400 leading-relaxed pl-6.5">
+                    Permits the strategy to completely bypass long-term EMA 200 proximity barrier limits when ADX momentum is higher than the HF ADX Threshold, letting trade entries pass immediately.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Section 4: Trend Alignment & Strength */}
+            <div className="border border-slate-200/80 rounded-xl p-5 space-y-4 bg-white shadow-sm">
+              <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider font-sans border-b border-slate-100 pb-2">
+                Trend Alignment & Strength Setup (EMA/ADX)
+              </h4>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Trend Alignment ADX Threshold</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="5"
+                    max="60"
+                    value={msConfig.trend_alignment_adx_threshold}
+                    onChange={(e) => setMsConfig({ ...msConfig, trend_alignment_adx_threshold: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    The ADX threshold representing strong trend alignment. If ADX is higher than this value, trend-following filters are activated (Standard: 30).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Super Trend ADX Threshold</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="5"
+                    max="60"
+                    value={msConfig.super_trend_adx_threshold}
+                    onChange={(e) => setMsConfig({ ...msConfig, super_trend_adx_threshold: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    The ADX threshold representing an extremely strong trend, unlocking more aggressive entries or tighter trailing stops (Standard: 35).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Fast EMA Period</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="2"
+                    max="100"
+                    value={msConfig.fast_ema_period}
+                    onChange={(e) => setMsConfig({ ...msConfig, fast_ema_period: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Fast-moving exponential moving average period used to determine short-term momentum and alignment (Standard: 20).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Medium EMA Period</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="5"
+                    max="200"
+                    value={msConfig.medium_ema_period}
+                    onChange={(e) => setMsConfig({ ...msConfig, medium_ema_period: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Medium-moving exponential moving average period used as intermediate trend filter or support zone (Standard: 50).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Slow EMA Period</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="20"
+                    max="500"
+                    value={msConfig.slow_ema_period}
+                    onChange={(e) => setMsConfig({ ...msConfig, slow_ema_period: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Slow-moving exponential moving average period representing long-term trend direction and baseline support/resistance (Standard: 200).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Market Structure Timeframe (Min)</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="1"
+                    max="60"
+                    value={msConfig.timeframe_minutes !== undefined ? msConfig.timeframe_minutes : 5}
+                    onChange={(e) => setMsConfig({ ...msConfig, timeframe_minutes: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    The candle interval (in minutes) used to construct and analyze structural swing levels (HH/HL/LH/LL). Higher values (e.g. 5m) filter out 1m noise and align with larger charts.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5 md:col-span-2 border-t border-slate-100 pt-4">
+                  <h4 className="text-xs font-sans font-semibold text-slate-700 uppercase tracking-wider mb-1">Solution A: Micro-Trend Alignment Filters</h4>
+                </div>
+
+                <div className="space-y-1.5 flex items-center justify-between md:col-span-2 bg-slate-50 border border-slate-200/60 rounded-xl p-4">
+                  <div className="space-y-0.5">
+                    <span className="text-xs font-sans font-semibold text-slate-700">Enable Micro-Trend Alignment Filter</span>
+                    <p className="text-[10px] text-slate-400 leading-relaxed">
+                      Filters counter-trend range reversals & breakouts. Ensures short-term 1m momentum aligns with entry direction before launching trade.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMsConfig({ ...msConfig, micro_trend_alignment_enabled: !msConfig.micro_trend_alignment_enabled })}
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                      msConfig.micro_trend_alignment_enabled ? "bg-indigo-600" : "bg-slate-200"
+                    }`}
+                  >
+                    <span
+                      className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                        msConfig.micro_trend_alignment_enabled ? "translate-x-5" : "translate-x-0"
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Micro-Trend Fast EMA</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="2"
+                    max="50"
+                    disabled={!msConfig.micro_trend_alignment_enabled}
+                    value={msConfig.micro_trend_fast_period || ""}
+                    onChange={(e) => setMsConfig({ ...msConfig, micro_trend_fast_period: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono disabled:opacity-50"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Fast EMA period for tracking immediate micro-trend direction changes (Standard: 5).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Micro-Trend Slow EMA</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="5"
+                    max="100"
+                    disabled={!msConfig.micro_trend_alignment_enabled}
+                    value={msConfig.micro_trend_slow_period || ""}
+                    onChange={(e) => setMsConfig({ ...msConfig, micro_trend_slow_period: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono disabled:opacity-50"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Slow EMA period for dynamic micro-trend baseline reference (Standard: 15).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5 md:col-span-2 border-t border-slate-100 pt-4">
+                  <h4 className="text-xs font-sans font-semibold text-slate-700 uppercase tracking-wider mb-1">Solution B: Setup 2 Fallback Crossover Configuration</h4>
+                </div>
+
+                <div className="space-y-1.5 flex items-center justify-between md:col-span-2 bg-slate-50 border border-slate-200/60 rounded-xl p-4">
+                  <div className="space-y-0.5">
+                    <span className="text-xs font-sans font-semibold text-slate-700">Enable Fallback Crossover Confirmation</span>
+                    <p className="text-[10px] text-slate-400 leading-relaxed">
+                      Validates retracement for dynamic EMA zones (50/100/200) using a micro EMA crossover as a fallback entry filter when single or multi-candle rejection patterns fail.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMsConfig({ ...msConfig, fallback_crossover_enabled: !msConfig.fallback_crossover_enabled })}
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                      msConfig.fallback_crossover_enabled ? "bg-indigo-600" : "bg-slate-200"
+                    }`}
+                  >
+                    <span
+                      className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                        msConfig.fallback_crossover_enabled ? "translate-x-5" : "translate-x-0"
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Fallback Fast EMA Period</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="2"
+                    max="50"
+                    disabled={!msConfig.fallback_crossover_enabled}
+                    value={msConfig.fallback_crossover_fast_period || ""}
+                    onChange={(e) => setMsConfig({ ...msConfig, fallback_crossover_fast_period: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono disabled:opacity-50"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Fast EMA period for the fallback crossover confirmation (Standard: 5).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Fallback Slow EMA Period</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="5"
+                    max="100"
+                    disabled={!msConfig.fallback_crossover_enabled}
+                    value={msConfig.fallback_crossover_slow_period || ""}
+                    onChange={(e) => setMsConfig({ ...msConfig, fallback_crossover_slow_period: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono disabled:opacity-50"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Slow EMA period for the fallback crossover confirmation (Standard: 15).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Fallback Bounce ATR Fraction</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    max="1.0"
+                    disabled={!msConfig.fallback_crossover_enabled}
+                    value={msConfig.fallback_crossover_bounce_atr_fraction !== undefined ? msConfig.fallback_crossover_bounce_atr_fraction : 0.15}
+                    onChange={(e) => setMsConfig({ ...msConfig, fallback_crossover_bounce_atr_fraction: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono disabled:opacity-50"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Required bounce off the dynamic EMA (expressed as a fraction of ATR) to confirm return of trend momentum (Standard: 0.15).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Fallback Invalidation ATR Fraction</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    max="2.0"
+                    disabled={!msConfig.fallback_crossover_enabled}
+                    value={msConfig.fallback_crossover_invalidation_atr_fraction !== undefined ? msConfig.fallback_crossover_invalidation_atr_fraction : 0.25}
+                    onChange={(e) => setMsConfig({ ...msConfig, fallback_crossover_invalidation_atr_fraction: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono disabled:opacity-50"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Maximum price breakout/retracement penetration below the slow fallback EMA (expressed as a fraction of ATR) before the setup is invalidated (Standard: 0.25).
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Isolated Crossover Entry Strategy */}
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <div>
+                  <h4 className="text-sm font-semibold text-slate-800">Isolated Fast EMA Crossover Strategy</h4>
+                  <p className="text-xs text-slate-400">
+                    Bypasses the deeper pullback/market structure logic for high-momentum markets using only fast EMA crossovers.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMsConfig({ ...msConfig, crossover_only_strategy_enabled: !msConfig.crossover_only_strategy_enabled })}
+                  className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                    msConfig.crossover_only_strategy_enabled ? "bg-indigo-600" : "bg-slate-200"
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                      msConfig.crossover_only_strategy_enabled ? "translate-x-5" : "translate-x-0"
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Crossover Fast EMA Period</label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="100"
+                    disabled={!msConfig.crossover_only_strategy_enabled}
+                    value={msConfig.crossover_only_fast_period !== undefined ? msConfig.crossover_only_fast_period : 5}
+                    onChange={(e) => setMsConfig({ ...msConfig, crossover_only_fast_period: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono disabled:opacity-50"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    The short-term EMA period for fast crossover signal generation (Standard: 5).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Crossover Slow EMA Period</label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="100"
+                    disabled={!msConfig.crossover_only_strategy_enabled}
+                    value={msConfig.crossover_only_slow_period !== undefined ? msConfig.crossover_only_slow_period : 15}
+                    onChange={(e) => setMsConfig({ ...msConfig, crossover_only_slow_period: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono disabled:opacity-50"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    The medium-term EMA period for slow crossover reference (Standard: 15).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Crossover RSI Limit</label>
+                  <input
+                    type="number"
+                    min="10"
+                    max="90"
+                    disabled={!msConfig.crossover_only_strategy_enabled}
+                    value={msConfig.crossover_only_rsi_limit !== undefined ? msConfig.crossover_only_rsi_limit : 70}
+                    onChange={(e) => setMsConfig({ ...msConfig, crossover_only_rsi_limit: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono disabled:opacity-50"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    RSI limit to prevent overbought longs (&gt; limit) or oversold shorts (&lt; 100 - limit) (Standard: 70).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Crossover ADX Threshold</label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="100"
+                    disabled={!msConfig.crossover_only_strategy_enabled}
+                    value={msConfig.crossover_only_adx_threshold !== undefined ? msConfig.crossover_only_adx_threshold : 25}
+                    onChange={(e) => setMsConfig({ ...msConfig, crossover_only_adx_threshold: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono disabled:opacity-50"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    Minimum ADX to confirm there is a sufficiently strong trend before entering (Standard: 25).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Crossover Lookback Candles</label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="50"
+                    disabled={!msConfig.crossover_only_strategy_enabled}
+                    value={msConfig.crossover_only_lookback_candles !== undefined ? msConfig.crossover_only_lookback_candles : 5}
+                    onChange={(e) => setMsConfig({ ...msConfig, crossover_only_lookback_candles: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono disabled:opacity-50"
+                  />
+                  <p className="text-[10px] text-slate-400 leading-relaxed">
+                    The number of recent candles to scan for a valid Fast/Slow EMA crossover event (Standard: 5).
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Smart Money Concepts (SMC) & Liquidity Grab Strategy Controls */}
+            <div className="bg-white border border-indigo-100 rounded-xl p-5 space-y-5 shadow-sm">
+              <div className="border-b border-slate-100 pb-3">
+                <h4 className="text-sm font-sans font-bold text-indigo-900 flex items-center gap-2">
+                  <span className="px-2 py-0.5 bg-indigo-50 text-indigo-700 text-[10px] rounded border border-indigo-200">SMC ENGINE</span>
+                  Smart Money Concepts & Liquidity Grab Trading Strategy
+                </h4>
+                <p className="text-xs text-slate-500 font-sans mt-1">
+                  Integrates institutional liquidity sweep detection, Change of Character (CHoCH) structural shifts, 3-candle Fair Value Gap (FVG) inefficiencies, Equal Highs/Lows (EQH/EQL) liquidity pools, Order Blocks, and Asian session range sweeps.
+                </p>
+              </div>
+
+              {/* Grid 1: Liquidity Sweep & CHoCH */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-1.5 flex items-center justify-between bg-slate-50 border border-slate-200/60 rounded-xl p-4">
+                  <div className="space-y-0.5">
+                    <span className="text-xs font-sans font-semibold text-slate-800">Enable Liquidity Sweep Strategy (Setup 3)</span>
+                    <p className="text-[10px] text-slate-400">Captures fake breakouts and stop hunts at key support/resistance levels.</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMsConfig({ ...msConfig, liquidity_sweep_enabled: !msConfig.liquidity_sweep_enabled })}
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                      msConfig.liquidity_sweep_enabled !== false ? "bg-indigo-600" : "bg-slate-200"
+                    }`}
+                  >
+                    <span
+                      className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                        msConfig.liquidity_sweep_enabled !== false ? "translate-x-5" : "translate-x-0"
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="space-y-1.5 flex items-center justify-between bg-slate-50 border border-slate-200/60 rounded-xl p-4">
+                  <div className="space-y-0.5">
+                    <span className="text-xs font-sans font-semibold text-slate-800">Require Change of Character (CHoCH)</span>
+                    <p className="text-[10px] text-slate-400">Demands a lower-timeframe market structure shift following a sweep before confirming entry.</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMsConfig({ ...msConfig, choch_confirmation_enabled: !msConfig.choch_confirmation_enabled })}
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                      msConfig.choch_confirmation_enabled !== false ? "bg-indigo-600" : "bg-slate-200"
+                    }`}
+                  >
+                    <span
+                      className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                        msConfig.choch_confirmation_enabled !== false ? "translate-x-5" : "translate-x-0"
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Liquidity Sweep Lookback Candles</label>
+                  <input
+                    type="number"
+                    min="5"
+                    max="100"
+                    value={msConfig.liquidity_sweep_lookback_candles || 20}
+                    onChange={(e) => setMsConfig({ ...msConfig, liquidity_sweep_lookback_candles: parseInputNumber(e.target.value) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400">Number of historical candles scanned to identify key range liquidity boundaries (Standard: 20).</p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Min Sweep Wick Ratio</label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min="0.1"
+                    max="0.9"
+                    value={msConfig.liquidity_sweep_min_wick_ratio || 0.35}
+                    onChange={(e) => setMsConfig({ ...msConfig, liquidity_sweep_min_wick_ratio: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400">Minimum percentage of the sweep candle's total height that must be rejection wick (Standard: 0.35 / 35%).</p>
+                </div>
+              </div>
+
+              {/* Grid 2: FVG and Order Blocks */}
+              <div className="border-t border-slate-100 pt-4 grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-1.5 flex items-center justify-between bg-slate-50 border border-slate-200/60 rounded-xl p-4">
+                  <div className="space-y-0.5">
+                    <span className="text-xs font-sans font-semibold text-slate-800">Enable Fair Value Gap (FVG) Strategy (Setup 4)</span>
+                    <p className="text-[10px] text-slate-400">Detects 3-candle price inefficiencies and trades retests into the FVG gap zone.</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMsConfig({ ...msConfig, fvg_strategy_enabled: !msConfig.fvg_strategy_enabled })}
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                      msConfig.fvg_strategy_enabled !== false ? "bg-indigo-600" : "bg-slate-200"
+                    }`}
+                  >
+                    <span
+                      className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                        msConfig.fvg_strategy_enabled !== false ? "translate-x-5" : "translate-x-0"
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="space-y-1.5 flex items-center justify-between bg-slate-50 border border-slate-200/60 rounded-xl p-4">
+                  <div className="space-y-0.5">
+                    <span className="text-xs font-sans font-semibold text-slate-800">Enable Order Block Strategy (Setup 5)</span>
+                    <p className="text-[10px] text-slate-400">Identifies institutional up/down manipulation candles prior to displacement moves.</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMsConfig({ ...msConfig, order_block_strategy_enabled: !msConfig.order_block_strategy_enabled })}
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                      msConfig.order_block_strategy_enabled !== false ? "bg-indigo-600" : "bg-slate-200"
+                    }`}
+                  >
+                    <span
+                      className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                        msConfig.order_block_strategy_enabled !== false ? "translate-x-5" : "translate-x-0"
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">FVG Entry Target Level</label>
+                  <select
+                    value={msConfig.fvg_entry_level || "CONSEQUENT_ENCROACHMENT"}
+                    onChange={(e) => setMsConfig({ ...msConfig, fvg_entry_level: e.target.value as any })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-sans"
+                  >
+                    <option value="CONSEQUENT_ENCROACHMENT">50% Midpoint (Consequent Encroachment / CE)</option>
+                    <option value="BOUNDARY">Outer Boundary / Edge</option>
+                  </select>
+                  <p className="text-[10px] text-slate-400">Determines if entries trigger at 50% FVG fill or outer boundary.</p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-mono text-slate-400 uppercase">Min FVG Gap ATR Ratio</label>
+                  <input
+                    type="number"
+                    step="0.02"
+                    min="0.05"
+                    max="0.5"
+                    value={msConfig.fvg_min_gap_atr_ratio || 0.12}
+                    onChange={(e) => setMsConfig({ ...msConfig, fvg_min_gap_atr_ratio: parseInputNumber(e.target.value, true) })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400 outline-none font-mono"
+                  />
+                  <p className="text-[10px] text-slate-400">Minimum gap size expressed as a fraction of ATR (Standard: 0.12).</p>
+                </div>
+              </div>
+
+              {/* Grid 3: EQH/EQL, Asian Session Range, and SMC TP */}
+              <div className="border-t border-slate-100 pt-4 grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div className="space-y-1.5 bg-slate-50 border border-slate-200/60 rounded-xl p-4">
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-xs font-sans font-semibold text-slate-800">Equal Highs / Lows (EQH/EQL)</span>
+                    <button
+                      type="button"
+                      onClick={() => setMsConfig({ ...msConfig, eqh_eql_detection_enabled: !msConfig.eqh_eql_detection_enabled })}
+                      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out ${
+                        msConfig.eqh_eql_detection_enabled !== false ? "bg-indigo-600" : "bg-slate-200"
+                      }`}
+                    >
+                      <span
+                        className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                          msConfig.eqh_eql_detection_enabled !== false ? "translate-x-4" : "translate-x-0"
+                        }`}
+                      />
+                    </button>
+                  </div>
+                  <p className="text-[10px] text-slate-400">Tracks high-density double/triple top/bottom liquidity pools.</p>
+                </div>
+
+                <div className="space-y-1.5 bg-slate-50 border border-slate-200/60 rounded-xl p-4">
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-xs font-sans font-semibold text-slate-800">Asian Session Range Sweep</span>
+                    <button
+                      type="button"
+                      onClick={() => setMsConfig({ ...msConfig, asian_session_sweep_enabled: !msConfig.asian_session_sweep_enabled })}
+                      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out ${
+                        msConfig.asian_session_sweep_enabled !== false ? "bg-indigo-600" : "bg-slate-200"
+                      }`}
+                    >
+                      <span
+                        className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                          msConfig.asian_session_sweep_enabled !== false ? "translate-x-4" : "translate-x-0"
+                        }`}
+                      />
+                    </button>
+                  </div>
+                  <p className="text-[10px] text-slate-400">Detects sweeps of Asian session highs/lows during London/NY killzones.</p>
+                </div>
+
+                <div className="space-y-1.5 bg-slate-50 border border-slate-200/60 rounded-xl p-4">
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-xs font-sans font-semibold text-slate-800">SMC Liquidity Target TP</span>
+                    <button
+                      type="button"
+                      onClick={() => setMsConfig({ ...msConfig, smc_tp_targeting_enabled: !msConfig.smc_tp_targeting_enabled })}
+                      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out ${
+                        msConfig.smc_tp_targeting_enabled !== false ? "bg-indigo-600" : "bg-slate-200"
+                      }`}
+                    >
+                      <span
+                        className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                          msConfig.smc_tp_targeting_enabled !== false ? "translate-x-4" : "translate-x-0"
+                        }`}
+                      />
+                    </button>
+                  </div>
+                  <p className="text-[10px] text-slate-400">Dynamically sets Take Profit at opposing unmitigated liquidity pools.</p>
+                </div>
+              </div>
+            </div>
+
+            {/* Commit Button */}
+            <div className="border-t border-slate-200 pt-5 flex justify-end">
+              <button
+                onClick={() => handleSaveCategory("market_structure", msConfig)}
+                className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-sans font-semibold px-5 py-2.5 rounded-lg transition-colors duration-150 cursor-pointer shadow-sm"
+              >
+                COMMIT MARKET STRUCTURE PARAMETERS
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ================= WEIGHTED GATE SCORING TAB ================= */}
+        {activeTab === ("gate_scoring" as any) && (() => {
+          const totalWeight = Object.values(gateScoringConfig.weights || {}).reduce((sum: number, w: any) => sum + Number(w || 0), 0);
+          return (
+            <div className="space-y-6">
+              <div>
+                <h3 className="font-sans font-semibold text-sm text-slate-800">Weighted Gate Scoring Engine</h3>
+                <p className="text-xs text-slate-400 font-sans mt-1">
+                  Replace rigid binary trade filtering with a weighted confidence scoring model. All critical safety and regulatory limits remain mandatory, but tactical gates contribute to a cumulative confidence score.
+                </p>
+              </div>
+
+              {/* Master Switch and Threshold */}
+              <div className="bg-slate-50/50 border border-slate-200 rounded-xl p-5 space-y-4">
+                <div className="flex items-center justify-between">
+                  <div className="space-y-0.5">
+                    <span className="text-xs font-sans font-semibold text-slate-700">Enable Weighted Gate Scoring</span>
+                    <p className="text-[10px] text-slate-400">When enabled, tactical gates are evaluated via confidence weights instead of strict binary pass/fail filters.</p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={gateScoringConfig.enabled}
+                    onChange={(e) => setGateScoringConfig({ ...gateScoringConfig, enabled: e.target.checked })}
+                    className="w-4 h-4 text-indigo-600 focus:ring-indigo-500 border-slate-300 rounded cursor-pointer"
+                  />
+                </div>
+
+                {gateScoringConfig.enabled && (
+                  <div className="border-t border-slate-200/60 pt-4 space-y-4">
+                    <div className="space-y-2">
+                      <label className="text-xs font-mono text-slate-400 uppercase flex justify-between">
+                        <span>Cumulative Confidence Entry Threshold</span>
+                        <span className="text-indigo-600 font-semibold">{gateScoringConfig.confidence_threshold}%</span>
+                      </label>
+                      <input
+                        type="range"
+                        min="10"
+                        max="100"
+                        step="5"
+                        value={gateScoringConfig.confidence_threshold}
+                        onChange={(e) => setGateScoringConfig({ ...gateScoringConfig, confidence_threshold: Number(e.target.value) })}
+                        className="w-full accent-indigo-600 h-1 bg-slate-200 rounded-lg appearance-none cursor-pointer"
+                      />
+                      <p className="text-[10px] text-slate-400 leading-relaxed">
+                        The minimum overall confidence score (out of 100%) required from passed tactical gates to permit trade initiation. The Market Structure Confirmation remains a mandatory final filter regardless of this threshold.
+                      </p>
+                    </div>
+
+                    {/* Softened Gate Discounting Controls */}
+                    <div className="border-t border-slate-200/40 pt-4 space-y-4">
+                      <div className="flex items-center justify-between">
+                        <div className="space-y-0.5">
+                          <span className="text-xs font-sans font-semibold text-slate-700">Enable Softened Gate Weight Discounting</span>
+                          <p className="text-[10px] text-slate-400">When enabled, any tactical gate that passes via "softened" requirements (relaxed via order flow) has its earned weight discounted.</p>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={gateScoringConfig.enable_weight_discounting !== false}
+                          onChange={(e) => setGateScoringConfig({ ...gateScoringConfig, enable_weight_discounting: e.target.checked })}
+                          className="w-4 h-4 text-indigo-600 focus:ring-indigo-500 border-slate-300 rounded cursor-pointer"
+                          id="config-enable-weight-discounting"
+                        />
+                      </div>
+
+                      {(gateScoringConfig.enable_weight_discounting !== false) && (
+                        <div className="space-y-2 pl-1 pt-1">
+                          <label className="text-xs font-mono text-slate-400 uppercase flex justify-between">
+                            <span>Softened Gate Weight Discount Factor</span>
+                            <span className="text-indigo-600 font-semibold">
+                              {Math.round((gateScoringConfig.softened_gate_discount_factor !== undefined ? gateScoringConfig.softened_gate_discount_factor : 0.5) * 100)}%
+                            </span>
+                          </label>
+                          <input
+                            type="range"
+                            min="0"
+                            max="100"
+                            step="5"
+                            value={Math.round((gateScoringConfig.softened_gate_discount_factor !== undefined ? gateScoringConfig.softened_gate_discount_factor : 0.5) * 100)}
+                            onChange={(e) => setGateScoringConfig({ 
+                              ...gateScoringConfig, 
+                              softened_gate_discount_factor: Number(e.target.value) / 100 
+                            })}
+                            className="w-full accent-indigo-600 h-1 bg-slate-200 rounded-lg appearance-none cursor-pointer"
+                          />
+                          <p className="text-[10px] text-slate-400 leading-relaxed">
+                            The percentage of the original gate's weight that is earned when it passes in a "softened" state. E.g., at 50%, a softened gate with 10% weight only contributes 5% to the cumulative score.
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Gate Weights Section */}
+              <div className="space-y-4">
+                <div className="flex justify-between items-center">
+                  <div>
+                    <h4 className="font-sans font-semibold text-xs text-slate-800">Tactical Gate Base Weights</h4>
+                    <p className="text-[10px] text-slate-400 mt-0.5">Assign custom relative weights to each tactical market filter.</p>
+                  </div>
+                  <div className={`px-2.5 py-1 rounded text-xs font-mono font-semibold ${totalWeight === 100 ? "bg-emerald-50 text-emerald-700 border border-emerald-200" : "bg-amber-50 text-amber-700 border border-amber-200"}`}>
+                    Total Sum: {totalWeight}% {totalWeight === 100 ? "✓ (Balanced)" : "⚠️ (Adjust to 100%)"}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-mono text-slate-400 uppercase flex justify-between">
+                      <span>CatBoost AI Prediction</span>
+                    </label>
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      max="100"
+                      value={gateScoringConfig.weights.catboost_ai}
+                      onChange={(e) => setGateScoringConfig({
+                        ...gateScoringConfig,
+                        weights: { ...gateScoringConfig.weights, catboost_ai: Number(e.target.value) }
+                      })}
+                      className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 outline-none font-mono focus:ring-1 focus:ring-indigo-400"
+                    />
+                    <p className="text-[10px] text-slate-400 leading-relaxed">Weight of machine learning price model direction/probability validation.</p>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-mono text-slate-400 uppercase flex justify-between">
+                      <span>Market Regime Filter</span>
+                    </label>
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      max="100"
+                      value={gateScoringConfig.weights.market_regime}
+                      onChange={(e) => setGateScoringConfig({
+                        ...gateScoringConfig,
+                        weights: { ...gateScoringConfig.weights, market_regime: Number(e.target.value) }
+                      })}
+                      className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 outline-none font-mono focus:ring-1 focus:ring-indigo-400"
+                    />
+                    <p className="text-[10px] text-slate-400 leading-relaxed">Weight of macro trend regime validation (e.g. Trend vs Ranging checks).</p>
+                  </div>
+
+                   <div className="space-y-1.5">
+                    <label className="text-xs font-mono text-slate-400 uppercase flex justify-between">
+                      <span>Exponential Trend Alignment</span>
+                    </label>
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      max="100"
+                      value={gateScoringConfig.weights.trend_alignment}
+                      onChange={(e) => setGateScoringConfig({
+                        ...gateScoringConfig,
+                        weights: { ...gateScoringConfig.weights, trend_alignment: Number(e.target.value) }
+                      })}
+                      className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 outline-none font-mono focus:ring-1 focus:ring-indigo-400"
+                    />
+                    <p className="text-[10px] text-slate-400 leading-relaxed">Weight of short-term multi-EMA alignments.</p>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-mono text-slate-400 uppercase flex justify-between">
+                      <span>ADX Trend Strength Filter</span>
+                    </label>
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      max="100"
+                      value={gateScoringConfig.weights.adx_strength !== undefined ? gateScoringConfig.weights.adx_strength : 5}
+                      onChange={(e) => setGateScoringConfig({
+                        ...gateScoringConfig,
+                        weights: { ...gateScoringConfig.weights, adx_strength: Number(e.target.value) }
+                      })}
+                      className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 outline-none font-mono focus:ring-1 focus:ring-indigo-400"
+                    />
+                    <p className="text-[10px] text-slate-400 leading-relaxed">Weight of ADX trend strength and velocity requirements.</p>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-mono text-slate-400 uppercase flex justify-between">
+                      <span>Relative Volume Confirmation</span>
+                    </label>
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      max="100"
+                      value={gateScoringConfig.weights.relative_volume}
+                      onChange={(e) => setGateScoringConfig({
+                        ...gateScoringConfig,
+                        weights: { ...gateScoringConfig.weights, relative_volume: Number(e.target.value) }
+                      })}
+                      className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 outline-none font-mono focus:ring-1 focus:ring-indigo-400"
+                    />
+                    <p className="text-[10px] text-slate-400 leading-relaxed">Weight of relative volume multiplier threshold requirements.</p>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-mono text-slate-400 uppercase flex justify-between">
+                      <span>Unified Value Extension Anchor (Z-Score)</span>
+                    </label>
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      max="100"
+                      value={gateScoringConfig.weights.overextension}
+                      onChange={(e) => setGateScoringConfig({
+                        ...gateScoringConfig,
+                        weights: { ...gateScoringConfig.weights, overextension: Number(e.target.value) }
+                      })}
+                      className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 outline-none font-mono focus:ring-1 focus:ring-indigo-400"
+                    />
+                    <p className="text-[10px] text-slate-400 leading-relaxed">Weight of normalized Z-score distance from fair value (VWAP deviation + EMA 100 + velocity).</p>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-mono text-slate-400 uppercase flex justify-between">
+                      <span>Order Flow Confirmation</span>
+                    </label>
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      max="100"
+                      value={gateScoringConfig.weights.order_flow}
+                      onChange={(e) => setGateScoringConfig({
+                        ...gateScoringConfig,
+                        weights: { ...gateScoringConfig.weights, order_flow: Number(e.target.value) }
+                      })}
+                      className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 outline-none font-mono focus:ring-1 focus:ring-indigo-400"
+                    />
+                    <p className="text-[10px] text-slate-400 leading-relaxed">Weight of Taker Buy ratios and imbalance deltas.</p>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-mono text-slate-400 uppercase flex justify-between">
+                      <span>Squeeze (Volatility Compression)</span>
+                    </label>
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      max="100"
+                      value={gateScoringConfig.weights.squeeze_filter}
+                      onChange={(e) => setGateScoringConfig({
+                        ...gateScoringConfig,
+                        weights: { ...gateScoringConfig.weights, squeeze_filter: Number(e.target.value) }
+                      })}
+                      className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 outline-none font-mono focus:ring-1 focus:ring-indigo-400"
+                    />
+                    <p className="text-[10px] text-slate-400 leading-relaxed">Weight of volatility compression and Bollinger Band squeeze releases.</p>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-mono text-slate-400 uppercase flex justify-between">
+                      <span>Order Book Imbalance Depth</span>
+                    </label>
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      max="100"
+                      value={gateScoringConfig.weights.order_book}
+                      onChange={(e) => setGateScoringConfig({
+                        ...gateScoringConfig,
+                        weights: { ...gateScoringConfig.weights, order_book: Number(e.target.value) }
+                      })}
+                      className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 outline-none font-mono focus:ring-1 focus:ring-indigo-400"
+                    />
+                    <p className="text-[10px] text-slate-400 leading-relaxed">Weight of bid/ask imbalance at core depth levels.</p>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-mono text-slate-400 uppercase flex justify-between">
+                      <span>MTF Volume Profile Gate</span>
+                    </label>
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      max="100"
+                      value={gateScoringConfig.weights.volume_profile !== undefined ? gateScoringConfig.weights.volume_profile : 10}
+                      onChange={(e) => setGateScoringConfig({
+                        ...gateScoringConfig,
+                        weights: { ...gateScoringConfig.weights, volume_profile: Number(e.target.value) }
+                      })}
+                      className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-800 outline-none font-mono focus:ring-1 focus:ring-indigo-400"
+                    />
+                    <p className="text-[10px] text-slate-400 leading-relaxed">Weight of multi-timeframe volume profiling and horizontal level checks.</p>
+                  </div>
+                </div>
+              </div>
+
+              {/* Adaptive Modifiers Section */}
+              <div className="border-t border-slate-200/60 pt-5 space-y-4">
+                <div>
+                  <h4 className="font-sans font-semibold text-xs text-slate-800">Dynamic Market Condition Modifiers</h4>
+                  <p className="text-[10px] text-slate-400 mt-0.5">Configure how gate weights adapt in real-time to trending, ranging, high volatility, and low volatility conditions.</p>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                  {/* Trending Modifier */}
+                  <div className="bg-slate-50 border border-slate-150 rounded-xl p-4 space-y-3">
+                    <span className="text-xs font-semibold text-indigo-700 block uppercase tracking-wider">Trending Conditions</span>
+                    <div className="space-y-3">
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>Trend Alignment Weight Boost</span>
+                          <span className="text-indigo-600 font-semibold font-mono">+{gateScoringConfig.adaptive_modifiers?.trending?.trend_alignment_weight_boost ?? 10}%</span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.trending?.trend_alignment_weight_boost ?? 10}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              trending: {
+                                ...gateScoringConfig.adaptive_modifiers?.trending,
+                                trend_alignment_weight_boost: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>CatBoost AI Weight Boost</span>
+                          <span className="text-indigo-600 font-semibold font-mono">+{gateScoringConfig.adaptive_modifiers?.trending?.catboost_weight_boost ?? 5}%</span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.trending?.catboost_weight_boost ?? 5}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              trending: {
+                                ...gateScoringConfig.adaptive_modifiers?.trending,
+                                catboost_weight_boost: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>ADX Trend Strength Boost</span>
+                          <span className="text-indigo-600 font-semibold font-mono">+{gateScoringConfig.adaptive_modifiers?.trending?.adx_strength_weight_boost ?? 10}%</span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.trending?.adx_strength_weight_boost ?? 10}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              trending: {
+                                ...gateScoringConfig.adaptive_modifiers?.trending,
+                                adx_strength_weight_boost: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>Order Flow Weight Boost</span>
+                          <span className="text-indigo-600 font-semibold font-mono">+{gateScoringConfig.adaptive_modifiers?.trending?.order_flow_weight_boost ?? 5}%</span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.trending?.order_flow_weight_boost ?? 5}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              trending: {
+                                ...gateScoringConfig.adaptive_modifiers?.trending,
+                                order_flow_weight_boost: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>Volume Profile Weight Boost/Reduction</span>
+                          <span className="text-indigo-600 font-semibold font-mono">
+                            {(gateScoringConfig.adaptive_modifiers?.trending?.volume_profile_weight_boost ?? -5) >= 0 ? "+" : ""}
+                            {gateScoringConfig.adaptive_modifiers?.trending?.volume_profile_weight_boost ?? -5}%
+                          </span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.trending?.volume_profile_weight_boost ?? -5}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              trending: {
+                                ...gateScoringConfig.adaptive_modifiers?.trending,
+                                volume_profile_weight_boost: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>Squeeze Filter Weight Reduction</span>
+                          <span className="text-indigo-600 font-semibold font-mono">{gateScoringConfig.adaptive_modifiers?.trending?.squeeze_filter_weight_reduction ?? -10}%</span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.trending?.squeeze_filter_weight_reduction ?? -10}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              trending: {
+                                ...gateScoringConfig.adaptive_modifiers?.trending,
+                                squeeze_filter_weight_reduction: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Ranging Modifier */}
+                  <div className="bg-slate-50 border border-slate-150 rounded-xl p-4 space-y-3">
+                    <span className="text-xs font-semibold text-amber-700 block uppercase tracking-wider">Ranging Conditions</span>
+                    <div className="space-y-3">
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>Order Flow Weight Boost</span>
+                          <span className="text-indigo-600 font-semibold font-mono">+{gateScoringConfig.adaptive_modifiers?.ranging?.order_flow_weight_boost ?? 15}%</span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.ranging?.order_flow_weight_boost ?? 15}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              ranging: {
+                                ...gateScoringConfig.adaptive_modifiers?.ranging,
+                                order_flow_weight_boost: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>Value Extension (Z-Score) Weight Boost</span>
+                          <span className="text-indigo-600 font-semibold font-mono">+{gateScoringConfig.adaptive_modifiers?.ranging?.overextension_weight_boost ?? 15}%</span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.ranging?.overextension_weight_boost ?? 15}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              ranging: {
+                                ...gateScoringConfig.adaptive_modifiers?.ranging,
+                                overextension_weight_boost: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>Order Book Imbalance Weight Boost</span>
+                          <span className="text-indigo-600 font-semibold font-mono">+{gateScoringConfig.adaptive_modifiers?.ranging?.order_book_weight_boost ?? 10}%</span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.ranging?.order_book_weight_boost ?? 10}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              ranging: {
+                                ...gateScoringConfig.adaptive_modifiers?.ranging,
+                                order_book_weight_boost: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>Trend Alignment Weight Reduction</span>
+                          <span className="text-indigo-600 font-semibold font-mono">{gateScoringConfig.adaptive_modifiers?.ranging?.trend_alignment_weight_reduction ?? -10}%</span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.ranging?.trend_alignment_weight_reduction ?? -10}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              ranging: {
+                                ...gateScoringConfig.adaptive_modifiers?.ranging,
+                                trend_alignment_weight_reduction: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>ADX Trend Strength Weight Reduction</span>
+                          <span className="text-indigo-600 font-semibold font-mono">{gateScoringConfig.adaptive_modifiers?.ranging?.adx_strength_weight_reduction ?? -10}%</span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.ranging?.adx_strength_weight_reduction ?? -10}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              ranging: {
+                                ...gateScoringConfig.adaptive_modifiers?.ranging,
+                                adx_strength_weight_reduction: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>Volume Profile Weight Boost/Reduction</span>
+                          <span className="text-indigo-600 font-semibold font-mono">
+                            {(gateScoringConfig.adaptive_modifiers?.ranging?.volume_profile_weight_boost ?? 10) >= 0 ? "+" : ""}
+                            {gateScoringConfig.adaptive_modifiers?.ranging?.volume_profile_weight_boost ?? 10}%
+                          </span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.ranging?.volume_profile_weight_boost ?? 10}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              ranging: {
+                                ...gateScoringConfig.adaptive_modifiers?.ranging,
+                                volume_profile_weight_boost: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* High Volatility Modifier */}
+                  <div className="bg-slate-50 border border-slate-150 rounded-xl p-4 space-y-3">
+                    <span className="text-xs font-semibold text-rose-700 block uppercase tracking-wider">High Volatility Conditions</span>
+                    <div className="space-y-3">
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>Relative Volume Weight Boost</span>
+                          <span className="text-indigo-600 font-semibold font-mono">+{gateScoringConfig.adaptive_modifiers?.high_volatility?.relative_volume_weight_boost ?? 10}%</span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.high_volatility?.relative_volume_weight_boost ?? 10}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              high_volatility: {
+                                ...gateScoringConfig.adaptive_modifiers?.high_volatility,
+                                relative_volume_weight_boost: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>Value Extension (Z-Score) Weight Boost</span>
+                          <span className="text-indigo-600 font-semibold font-mono">+{gateScoringConfig.adaptive_modifiers?.high_volatility?.overextension_weight_boost ?? 10}%</span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.high_volatility?.overextension_weight_boost ?? 10}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              high_volatility: {
+                                ...gateScoringConfig.adaptive_modifiers?.high_volatility,
+                                overextension_weight_boost: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>Order Book Imbalance Depth Boost</span>
+                          <span className="text-indigo-600 font-semibold font-mono">+{gateScoringConfig.adaptive_modifiers?.high_volatility?.order_book_weight_boost ?? 15}%</span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.high_volatility?.order_book_weight_boost ?? 15}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              high_volatility: {
+                                ...gateScoringConfig.adaptive_modifiers?.high_volatility,
+                                order_book_weight_boost: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>Order Flow Weight Boost</span>
+                          <span className="text-indigo-600 font-semibold font-mono">+{gateScoringConfig.adaptive_modifiers?.high_volatility?.order_flow_weight_boost ?? 10}%</span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.high_volatility?.order_flow_weight_boost ?? 10}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              high_volatility: {
+                                ...gateScoringConfig.adaptive_modifiers?.high_volatility,
+                                order_flow_weight_boost: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>Volume Profile Weight Boost/Reduction</span>
+                          <span className="text-indigo-600 font-semibold font-mono">
+                            {(gateScoringConfig.adaptive_modifiers?.high_volatility?.volume_profile_weight_boost ?? 5) >= 0 ? "+" : ""}
+                            {gateScoringConfig.adaptive_modifiers?.high_volatility?.volume_profile_weight_boost ?? 5}%
+                          </span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.high_volatility?.volume_profile_weight_boost ?? 5}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              high_volatility: {
+                                ...gateScoringConfig.adaptive_modifiers?.high_volatility,
+                                volume_profile_weight_boost: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>Trend Alignment Weight Reduction</span>
+                          <span className="text-indigo-600 font-semibold font-mono">{gateScoringConfig.adaptive_modifiers?.high_volatility?.trend_alignment_weight_reduction ?? -5}%</span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.high_volatility?.trend_alignment_weight_reduction ?? -5}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              high_volatility: {
+                                ...gateScoringConfig.adaptive_modifiers?.high_volatility,
+                                trend_alignment_weight_reduction: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Low Volatility Modifier */}
+                  <div className="bg-slate-50 border border-slate-150 rounded-xl p-4 space-y-3">
+                    <span className="text-xs font-semibold text-emerald-700 block uppercase tracking-wider">Low Volatility Conditions</span>
+                    <div className="space-y-3">
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>Squeeze Filter Weight Boost</span>
+                          <span className="text-indigo-600 font-semibold font-mono">+{gateScoringConfig.adaptive_modifiers?.low_volatility?.squeeze_filter_weight_boost ?? 15}%</span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.low_volatility?.squeeze_filter_weight_boost ?? 15}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              low_volatility: {
+                                ...gateScoringConfig.adaptive_modifiers?.low_volatility,
+                                squeeze_filter_weight_boost: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>Order Flow Weight Boost</span>
+                          <span className="text-indigo-600 font-semibold font-mono">+{gateScoringConfig.adaptive_modifiers?.low_volatility?.order_flow_weight_boost ?? 10}%</span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.low_volatility?.order_flow_weight_boost ?? 10}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              low_volatility: {
+                                ...gateScoringConfig.adaptive_modifiers?.low_volatility,
+                                order_flow_weight_boost: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>Relative Volume Weight Reduction</span>
+                          <span className="text-indigo-600 font-semibold font-mono">{gateScoringConfig.adaptive_modifiers?.low_volatility?.relative_volume_weight_reduction ?? -5}%</span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.low_volatility?.relative_volume_weight_reduction ?? -5}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              low_volatility: {
+                                ...gateScoringConfig.adaptive_modifiers?.low_volatility,
+                                relative_volume_weight_reduction: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-mono text-slate-500 uppercase flex justify-between">
+                          <span>Volume Profile Weight Boost/Reduction</span>
+                          <span className="text-indigo-600 font-semibold font-mono">
+                            {(gateScoringConfig.adaptive_modifiers?.low_volatility?.volume_profile_weight_boost ?? 0) >= 0 ? "+" : ""}
+                            {gateScoringConfig.adaptive_modifiers?.low_volatility?.volume_profile_weight_boost ?? 0}%
+                          </span>
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          value={gateScoringConfig.adaptive_modifiers?.low_volatility?.volume_profile_weight_boost ?? 0}
+                          onChange={(e) => setGateScoringConfig({
+                            ...gateScoringConfig,
+                            adaptive_modifiers: {
+                              ...gateScoringConfig.adaptive_modifiers,
+                              low_volatility: {
+                                ...gateScoringConfig.adaptive_modifiers?.low_volatility,
+                                volume_profile_weight_boost: Number(e.target.value)
+                              }
+                            }
+                          })}
+                          className="w-full bg-white border border-slate-200 rounded-lg p-2 text-xs font-mono outline-none"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Commit Button */}
+              <div className="border-t border-slate-200 pt-5 flex justify-end">
+                <button
+                  onClick={() => handleSaveCategory("gate_scoring", gateScoringConfig)}
+                  className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-sans font-semibold px-5 py-2.5 rounded-lg transition-colors duration-150 cursor-pointer shadow-sm"
+                >
+                  COMMIT SCORING PARAMETERS
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* ================= ROLLBACK AUDIT HISTORY TAB ================= */}
+        {activeTab === "history" && (
+          <div className="space-y-6">
+            <div>
+              <h3 className="font-sans font-semibold text-sm text-slate-800">Rollback & Audit Log</h3>
+              <p className="text-xs text-slate-400 font-sans mt-1">Review strategy parameter modifications and rollback previous executions.</p>
+            </div>
+
+            <div className="space-y-3 h-[400px] overflow-y-auto pr-1">
+              {history.map((entry) => (
+                <div
+                  key={entry.id}
+                  className="bg-slate-50/50 border border-slate-200 rounded-xl p-4 space-y-3"
+                >
+                  <div className="flex justify-between items-center text-xs border-b border-slate-200 pb-2">
+                    <span className="font-mono text-slate-400">
+                      {new Date(entry.timestamp).toLocaleString()}
+                    </span>
+                    <span className="px-2 py-0.5 bg-slate-100 text-slate-600 rounded-md font-sans text-[10px] border border-slate-200">
+                      {entry.changed_by}
+                    </span>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    {entry.changes.map((c, i) => (
+                      <div key={i} className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="font-mono text-slate-500 font-semibold">{c.key}</span>
+                        <span className="text-slate-400">:</span>
+                        <span className="px-1.5 py-0.5 bg-slate-100 text-slate-500 rounded font-mono">
+                          {JSON.stringify(c.old_value)}
+                        </span>
+                        <ArrowLeftRight className="w-3.5 h-3.5 text-slate-400" />
+                        <span className="px-1.5 py-0.5 bg-indigo-50 text-indigo-700 rounded font-mono">
+                          {JSON.stringify(c.new_value)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+              {history.length === 0 && (
+                <p className="text-slate-400 font-mono text-center text-xs italic py-10">No config modification audits found...</p>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
